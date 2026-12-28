@@ -117,6 +117,7 @@ fn start_page(id: &str) -> LayoutNode {
         *start_page = Some(okena_core::api::StartPage {
             id: id.into(),
             cwd: ".".into(),
+            artifact: None,
         });
     }
     node

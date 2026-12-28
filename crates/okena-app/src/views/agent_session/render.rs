@@ -14,6 +14,7 @@ use crate::ui::tokens::{ui_text, ui_text_md, ui_text_ms};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{h_flex, v_flex};
+use okena_core::harness::AgentAssetKind;
 
 impl AgentSessionPanel {
     fn chip(&self, text: String, color: u32, cx: &App) -> AnyElement {
@@ -1118,9 +1119,17 @@ impl AgentSessionPanel {
             ));
         }
 
+        // ── What there is to look at (artifacts.rs) ──────────────────────────
+        body = body.children(self.render_artifacts(info, cx));
+
         // ── What came out ────────────────────────────────────────────────────
-        body = body.child(self.section_heading("PRODUCED", Some(info.assets.len()), cx));
-        if info.assets.is_empty() {
+        let produced = info
+            .assets
+            .iter()
+            .filter(|a| a.kind != AgentAssetKind::Artifact)
+            .count();
+        body = body.child(self.section_heading("PRODUCED", Some(produced), cx));
+        if produced == 0 {
             body = body.child(self.note(
                 if info.mcp {
                     // Distinguishes "produced nothing" from "cannot tell us",
@@ -1137,6 +1146,9 @@ impl AgentSessionPanel {
             .then(|| info.assets.iter().position(crate::views::components::is_open_pr))
             .flatten();
         for (i, asset) in info.assets.iter().enumerate() {
+            if asset.kind == AgentAssetKind::Artifact {
+                continue;
+            }
             let footer = (loop_on == Some(i)).then(|| self.render_pr_loop(info, cx));
             let agent = self.agent_asks(info.closed(), info.running, cx);
             let review = self.review_asks(info, asset, cx);
@@ -1307,6 +1319,7 @@ impl AgentSessionPanel {
                 cx,
             ));
         }
+        body = body.children(self.render_artifacts(info, cx));
         body.into_any_element()
     }
 

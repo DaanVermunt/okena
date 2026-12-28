@@ -545,6 +545,7 @@ const ASSET_KIND_LABEL: Record<SessionAsset["kind"], string> = {
   branch: "branch",
   document: "doc",
   task: "task",
+  artifact: "artifact",
   other: "link",
 };
 

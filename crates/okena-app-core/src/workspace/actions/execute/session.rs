@@ -1301,6 +1301,7 @@ mod tests {
         incoming.layout = Some(LayoutNode::new_start_page(okena_core::api::StartPage {
             id: "waiting".into(),
             cwd: "/project/subdir".into(),
+            artifact: None,
         }));
         let prepared = prepare_workspace_replacement(data(incoming), &AppSettings::default());
         assert!(prepared.ordinary.is_empty());

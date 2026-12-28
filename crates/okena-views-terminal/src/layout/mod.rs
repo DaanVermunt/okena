@@ -6,6 +6,7 @@
 //! - Individual terminal panes
 //! - Focus navigation between panes
 
+pub mod artifact_page;
 pub(crate) mod header_actions;
 pub mod layout_container;
 pub mod navigation;

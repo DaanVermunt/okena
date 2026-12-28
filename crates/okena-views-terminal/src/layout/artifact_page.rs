@@ -1,0 +1,320 @@
+//! An artifact tab: an HTML report or a web page in a native web view.
+//!
+//! The page is a native view placed over the window, so it does not follow
+//! GPUI's painting by itself: it has to be hidden when its tab leaves the
+//! screen, and whenever something of okena's own has to be reached beneath it
+//! (a dialog, the drop zones of a drag).
+//!
+//! Views are kept per window and page, not on the layout container showing
+//! them, because moving a tab makes a new container: the page keeps running
+//! instead of loading again.
+
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::{h_flex, v_flex};
+use okena_core::api::ArtifactPage;
+use okena_files::theme::theme;
+use okena_ui::icon_button::icon_button;
+use okena_ui::tokens::ui_text_ms;
+use okena_workspace::state::{WindowId, Workspace};
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct ArtifactViews(HashMap<(WindowId, String), Entity<ArtifactView>>);
+
+impl Global for ArtifactViews {}
+
+/// Lives as long as the view is drawn in consecutive frames.
+struct Shown;
+
+pub struct ArtifactView {
+    page: ArtifactPage,
+    /// Whether the page is on this machine or the web, so a web view here can
+    /// load it. A file on another machine cannot be.
+    reachable: bool,
+    /// Which [`Shown`] is the current one. Moving a tab makes the new one
+    /// before the old one is released, and the old one must not hide the page.
+    shown: Option<EntityId>,
+    covered: bool,
+    #[cfg(target_os = "macos")]
+    web: Option<Entity<gpui_webview::WebView>>,
+    error: Option<String>,
+}
+
+/// The icon of an artifact's tab: a report, or a page on the web.
+pub fn icon(page: &ArtifactPage) -> &'static str {
+    if page.url.starts_with("file:") {
+        "icons/file-text.svg"
+    } else {
+        "icons/link.svg"
+    }
+}
+
+/// The view of the artifact pane `page_id` in this window, made on first use.
+#[allow(clippy::too_many_arguments)]
+pub fn view_for(
+    window_id: WindowId,
+    project_id: &str,
+    page_id: &str,
+    page: &ArtifactPage,
+    local: bool,
+    workspace: &Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ArtifactView> {
+    let key = (window_id, page_id.to_string());
+    if let Some(view) = cx.default_global::<ArtifactViews>().0.get(&key).cloned() {
+        view.update(cx, |view, cx| view.show_page(page, cx));
+        return view;
+    }
+    let reachable = local || !page.url.starts_with("file:");
+    let view = cx.new(|cx| ArtifactView::new(page.clone(), reachable, window, cx));
+    cx.default_global::<ArtifactViews>()
+        .0
+        .insert(key.clone(), view.clone());
+
+    // Dropped once the pane is closed, or with its window.
+    let project_id = project_id.to_string();
+    let closed_key = key.clone();
+    let watch = cx.observe(workspace, move |workspace, cx| {
+        let open = workspace
+            .read(cx)
+            .project(&project_id)
+            .and_then(|project| project.layout.as_ref())
+            .is_some_and(|layout| layout.find_terminal_path(&closed_key.1).is_some());
+        if !open {
+            cx.default_global::<ArtifactViews>().0.remove(&closed_key);
+        }
+    });
+    let handle = window.window_handle().window_id();
+    let window_closed = cx.on_window_closed(move |cx, closed| {
+        if closed == handle {
+            cx.default_global::<ArtifactViews>().0.remove(&key);
+        }
+    });
+    view.update(cx, |_, cx| {
+        cx.on_release(move |_, _| drop((watch, window_closed)))
+            .detach();
+    });
+    view
+}
+
+impl ArtifactView {
+    fn new(
+        page: ArtifactPage,
+        reachable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let mut error = None;
+            let web = if reachable {
+                match build_web_view(&page.url, window, cx) {
+                    Ok(web) => Some(cx.new(|_| web)),
+                    Err(e) => {
+                        log::error!("Could not open an artifact's web view: {e}");
+                        error = Some(e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            Self {
+                page,
+                reachable,
+                shown: None,
+                covered: false,
+                web,
+                error,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, cx);
+            Self {
+                page,
+                reachable,
+                shown: None,
+                covered: false,
+                error: None,
+            }
+        }
+    }
+
+    /// Follow what the layout says the tab shows: load it again when it was
+    /// published again.
+    fn show_page(&mut self, page: &ArtifactPage, cx: &mut Context<Self>) {
+        if self.page == *page {
+            return;
+        }
+        let load = self.page.url != page.url || self.page.revision != page.revision;
+        self.page = page.clone();
+        if load {
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(web) = &self.web {
+            let url = self.page.url.clone();
+            web.update(cx, |web, _| web.load_url(&url));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(web) = &self.web {
+            web.update(cx, |web, _| {
+                if let Err(error) = web.back() {
+                    log::warn!("Artifact could not go back: {error}");
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
+    }
+
+    /// Hide the native view while `covered`, or show it again.
+    pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
+        if self.covered != covered {
+            self.covered = covered;
+            self.sync_visible(cx);
+            cx.notify();
+        }
+    }
+
+    fn sync_visible(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(web) = &self.web {
+            let visible = self.shown.is_some() && !self.covered;
+            web.update(cx, |web, _| {
+                if web.visible() != visible
+                    && let Err(error) = web.set_visible(visible)
+                {
+                    log::warn!("Artifact web view visibility: {error}");
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
+    }
+
+    /// Note that the view is drawn this frame. When a later frame leaves it
+    /// out, GPUI drops the keyed state, and the native view is hidden.
+    fn note_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = window.use_keyed_state("artifact-shown", cx, |_, _| Shown);
+        let id = shown.entity_id();
+        if self.shown == Some(id) {
+            return;
+        }
+        self.shown = Some(id);
+        cx.observe_release(&shown, move |this, _, cx| {
+            if this.shown == Some(id) {
+                this.shown = None;
+                this.sync_visible(cx);
+            }
+        })
+        .detach();
+        self.sync_visible(cx);
+    }
+
+    fn message(&self) -> Option<String> {
+        if let Some(error) = &self.error {
+            return Some(format!("Could not show this here: {error}"));
+        }
+        if !self.reachable {
+            return Some(
+                "This file is on another machine. Opening those here is not supported yet."
+                    .to_string(),
+            );
+        }
+        (!cfg!(target_os = "macos"))
+            .then(|| "Artifacts open in your browser on this system.".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_web_view(
+    url: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<gpui_webview::WebView, String> {
+    // A plain browser view: scripts, network and downloads (to ~/Downloads)
+    // work as in a browser. Links asking for a new window go to the real one.
+    let builder = wry::WebViewBuilder::new()
+        .with_url(url)
+        .with_devtools(true)
+        .with_accept_first_mouse(true)
+        .with_download_started_handler(|_, _| true)
+        .with_new_window_req_handler(|url, _| {
+            okena_core::process::open_url(&url);
+            wry::NewWindowResponse::Deny
+        });
+    gpui_webview::WebView::build(builder, window, cx).map_err(|error| error.to_string())
+}
+
+impl Render for ArtifactView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.note_shown(window, cx);
+        let t = theme(cx);
+        let url = self.page.url.clone();
+        let is_file = url.starts_with("file:");
+        let bar = h_flex()
+            .flex_shrink_0()
+            .h(px(26.0))
+            .px(px(8.0))
+            .gap(px(4.0))
+            .items_center()
+            .border_b_1()
+            .border_color(rgb(t.border))
+            .bg(rgb(t.bg_header))
+            .child(
+                icon_button("artifact-back", "icons/chevron-left.svg", &t)
+                    .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+            )
+            .child(
+                icon_button("artifact-reload", "icons/refresh.svg", &t)
+                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_muted))
+                    .child(if is_file {
+                        self.page.title.clone()
+                    } else {
+                        url.clone()
+                    }),
+            )
+            .child(
+                icon_button("artifact-browser", "icons/external-link.svg", &t)
+                    .on_click(move |_, _, _| okena_core::process::open_url(&url)),
+            );
+        let body = div().flex_1().min_h_0().w_full().relative();
+        let body = match self.message() {
+            Some(message) => body.child(
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_muted))
+                    .child(message),
+            ),
+            #[cfg(target_os = "macos")]
+            None => body.children(self.web.clone()),
+            #[cfg(not(target_os = "macos"))]
+            None => body,
+        };
+        v_flex().size_full().child(bar).child(body)
+    }
+}

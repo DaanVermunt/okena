@@ -178,7 +178,7 @@ export interface AgentLaunchOptions {
   mcp_config?: string[];
 }
 
-export type AgentAssetKind = "pull_request" | "branch" | "document" | "task" | "other";
+export type AgentAssetKind = "pull_request" | "branch" | "document" | "task" | "artifact" | "other";
 
 export interface AgentAsset {
   kind: AgentAssetKind;

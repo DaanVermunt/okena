@@ -605,6 +605,30 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "okena_publish_artifact",
+            "description":
+                "Show the user something you made: an HTML report, or a web page \
+                 such as a deployed preview. It appears under ARTIFACTS in this \
+                 session and opens in a tab beside you. Call it whenever you write \
+                 an HTML report or explainer, and again after each change: the same \
+                 path or url updates the same artifact and reloads its tab. Give \
+                 exactly one of `path` and `url`. A file is copied on its own, so \
+                 keep it self-contained (inline CSS, scripts and images).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short name for its tab." },
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path of the HTML file."
+                    },
+                    "url": { "type": "string", "description": "An http(s) page." }
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "okena_context_search",
             "description":
                 "Search the context this session may use: project map entries (areas, \
@@ -1368,6 +1392,7 @@ fn call_tool(params: &Value) -> Result<Value, Value> {
         "okena_start_work" => start_work(&args),
         "okena_move_to_space" => move_to_space(&args),
         "okena_register_asset" => register_asset(&args),
+        "okena_publish_artifact" => publish_artifact(&args),
         "okena_context_search" => context_search(&args),
         "okena_context_read" => context_read(&args),
         "okena_test_plan" => test_plan(&args),
@@ -2559,6 +2584,31 @@ fn rejects_field(error: &str, field: &str) -> bool {
     error.contains(&format!("unknown field `{field}`"))
 }
 
+fn publish_artifact(args: &Value) -> Result<Value, String> {
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let title = text("title").ok_or("`title` is required")?;
+    let source = match (text("path"), text("url")) {
+        (Some(path), None) => ("path", path),
+        (None, Some(url)) => ("url", url),
+        _ => return Err("give exactly one of `path` and `url`".to_string()),
+    };
+    let session = current_session()?;
+    let token = super::ensure_token()?;
+    let mut body = json!({
+        "action": "publish_artifact",
+        "project_id": session.project.id,
+        "title": title,
+    });
+    body[source.0] = json!(source.1);
+    let response = super::api_action(&token, &body.to_string())?;
+    Ok(json!({ "ok": true, "response": response }))
+}
+
 fn register_asset(args: &Value) -> Result<Value, String> {
     let kind = args
         .get("kind")
@@ -3421,6 +3471,7 @@ mod tests {
                 "okena_message_session",
                 "okena_move_to_space",
                 "okena_notify",
+                "okena_publish_artifact",
                 "okena_read_session",
                 "okena_register_asset",
                 "okena_report_spec",

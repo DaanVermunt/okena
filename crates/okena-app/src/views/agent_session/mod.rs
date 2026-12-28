@@ -11,6 +11,7 @@
 //! worktree, restart the agent, delete the workspace) need a workspace, a focus
 //! manager and a daemon client of their own.
 
+mod artifacts;
 mod ask;
 mod detect;
 mod launch;
@@ -191,6 +192,9 @@ pub struct AgentSessionPanel {
     /// Resolves the transport a session's terminal rides on. `None` in hosts
     /// that never show the terminal tab.
     remote_manager: Option<Entity<okena_remote_client::RemoteConnectionManager>>,
+    /// The daemon connections, in every host: opening an artifact goes through
+    /// them, terminal tab or not.
+    connections: Option<Entity<okena_remote_client::RemoteConnectionManager>>,
     terminal_focus: FocusHandle,
     /// Holds the keyboard while the delete card was opened by its shortcut,
     /// so Enter confirms and Escape cancels.
@@ -285,6 +289,7 @@ impl AgentSessionPanel {
             pending_delete: None,
             terminal: None,
             remote_manager: None,
+            connections: ctx.remote_manager,
             terminal_focus: cx.focus_handle(),
             delete_focus: cx.focus_handle(),
             delete_return_focus: None,

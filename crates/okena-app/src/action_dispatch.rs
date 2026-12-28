@@ -448,6 +448,7 @@ impl ActionDispatcher {
             }
             ActionRequest::CreateTerminal { project_id, .. }
             | ActionRequest::LaunchStartPage { project_id, .. }
+            | ActionRequest::OpenArtifact { project_id, .. }
             | ActionRequest::SplitTerminal { project_id, .. }
             | ActionRequest::AddTab { project_id, .. } => {
                 // Focus waits for the mirrored pane. The reveal waits for the
@@ -1347,6 +1348,26 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             // okena id — nothing to translate.
             project,
             branch,
+        },
+        ActionRequest::PublishArtifact {
+            project_id,
+            title,
+            path,
+            url,
+        } => ActionRequest::PublishArtifact {
+            project_id: s(&project_id),
+            title,
+            path,
+            url,
+        },
+        ActionRequest::OpenArtifact {
+            project_id,
+            url,
+            beside,
+        } => ActionRequest::OpenArtifact {
+            project_id: s(&project_id),
+            url,
+            beside,
         },
         ActionRequest::AgentReportStatus {
             project_id,

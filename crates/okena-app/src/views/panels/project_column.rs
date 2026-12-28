@@ -827,6 +827,15 @@ impl ProjectColumn {
                 )
                 .into_any_element()
         });
+        // An artifact is a native view over the window: only what is deferred is
+        // drawn above it. Okena's dialogs are not, so beneath one the page is
+        // hidden and the panel stays an ordinary element.
+        let raised = project.layout.as_ref().is_some_and(|l| l.shows_artifact())
+            && !self.focus_manager.read(cx).is_modal();
+        let floating = floating.map(|panel| match raised {
+            true => deferred(panel).into_any_element(),
+            false => panel,
+        });
         div()
             .id("project-column-content")
             .flex_1()

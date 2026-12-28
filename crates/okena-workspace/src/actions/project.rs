@@ -77,6 +77,7 @@ fn defer_empty_leaves(layout: &mut LayoutNode, cwd: &str) -> bool {
             *start_page = Some(okena_core::api::StartPage {
                 id: uuid::Uuid::new_v4().to_string(),
                 cwd: cwd.to_owned(),
+                artifact: None,
             });
             true
         }

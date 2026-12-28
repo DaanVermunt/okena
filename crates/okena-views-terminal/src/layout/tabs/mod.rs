@@ -370,8 +370,13 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             });
             let agent_stopped = child.is_agent() && terminal_id.is_none();
 
-            let tab_label = if start_page.is_some() {
-                "Start Page".to_owned()
+            let artifact_icon = start_page
+                .and_then(|page| page.artifact.as_deref())
+                .map(crate::layout::artifact_page::icon);
+            let tab_label = if let Some(page) = &start_page {
+                page.artifact
+                    .as_ref()
+                    .map_or_else(|| "Start Page".to_owned(), |a| a.title.clone())
             } else if agent_stopped {
                 "stopped".to_string()
             } else if let Some(ref tid) = terminal_id {
@@ -479,6 +484,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                             is_active,
                             &t,
                         );
+                        let icon_path = artifact_icon.unwrap_or(icon_path);
                         let icon_color = rgb(icon_color);
                         h_flex()
                             .min_w_0()
