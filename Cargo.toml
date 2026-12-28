@@ -12,7 +12,7 @@ gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-fast
 gpui-webview = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
 
 [workspace.package]
-version = "0.31.0"
+version = "0.32.0"
 
 [package]
 name = "okena"
