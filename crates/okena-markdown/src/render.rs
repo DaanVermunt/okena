@@ -10,7 +10,7 @@ use okena_ui::code_block::code_block_container;
 use okena_ui::tokens::ui_text_md;
 
 use super::style::{
-    COMPACT_SCALE, MdColors, body_line_height, body_size, code_block_size, heading_style, inline_code_size,
+    CODE_FONT, COMPACT_SCALE, MdColors, body_line_height, body_size, code_block_size, heading_style, inline_code_size,
     node_spacing, table_line_height,
 };
 use super::types::{FmValue, Frontmatter, Inline, ListItem, Node, char_len};
@@ -701,7 +701,7 @@ impl MarkdownDocument {
                         v_flex()
                             .px(px(12.0))
                             .py(px(8.0))
-                            .font_family("monospace")
+                            .font_family(CODE_FONT)
                             .text_size(code_block_size(cx))
                             .text_color(rgb(c.body))
                             .children(lines),
@@ -770,7 +770,7 @@ impl MarkdownDocument {
                     lines.push(div().text_color(rgb(c.body)).child(styled));
                     cursor += line_len + 1;
                 }
-                card.font_family("monospace").children(lines)
+                card.font_family(CODE_FONT).children(lines)
             }
             Frontmatter::Parsed(entries) => {
                 let mut cursor = 0usize;
@@ -1146,7 +1146,7 @@ impl MarkdownDocument {
                 // Emphasis, not a badge: the monospace face and a barely-there
                 // tint carry it, so a paragraph full of code reads as prose.
                 let chip = |d: Div| {
-                    d.font_family("monospace")
+                    d.font_family(CODE_FONT)
                         .text_size(inline_code_size(cx))
                         .px(px(3.0))
                         .rounded(px(3.0))

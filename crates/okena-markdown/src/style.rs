@@ -19,6 +19,10 @@ const BODY_PT: f32 = 14.0;
 const BODY_LEADING: f32 = 1.65;
 /// Brings the body size down to that of the interface around it.
 pub(crate) const COMPACT_SCALE: f32 = 12.0 / BODY_PT;
+/// The face code is set in. "monospace" is a fontconfig alias: elsewhere it
+/// names no font and code falls back to the proportional one, so there it is
+/// the face okena ships.
+pub const CODE_FONT: &str = if cfg!(target_os = "linux") { "monospace" } else { "JetBrains Mono" };
 /// Monospace reads a little larger than proportional text at the same nominal
 /// size, so inline code sits just below the body size.
 const INLINE_CODE_PT: f32 = 12.5;

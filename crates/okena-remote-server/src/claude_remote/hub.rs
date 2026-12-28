@@ -8,8 +8,9 @@ use okena_core::agent_session::is_valid_transcript_path;
 use okena_core::agent_status::AgentLifecycle;
 use okena_core::claude_remote::{
     ApiClaudeDecision, ApiClaudeDialog, ApiClaudePrLink, ApiClaudePromptDelivery,
-    ApiClaudeRunningSubagent, ApiClaudeSession, ApiClaudeSubagentList, ApiClaudeTranscriptPage,
-    ClaudeHookRequest, ClaudeTerminalInfo,
+    ApiClaudeRunInfo, ApiClaudeRunningSubagent, ApiClaudeSession, ApiClaudeSubagentList,
+    ApiClaudeTranscriptPage, ClaudeHookRequest, ClaudeStatusLine, ClaudeTerminalInfo,
+    UPLOAD_FILE_PREFIX,
 };
 use okena_core::keys::SpecialKey;
 use parking_lot::Mutex;
@@ -309,7 +310,7 @@ impl TerminalState {
     /// prompt queued for the pane, unless nothing can be typed into it (a
     /// `claude` started through a wrapper): the channel is its only way in.
     fn channel_route(&self, text: &str, now: Instant, info: &ClaudeTerminalInfo) -> ChannelRoute {
-        if !self.channel.is_attached(now) || is_slash_command(text) {
+        if !self.channel.is_attached(now) || is_slash_command(text) || mentions_upload(text) {
             return ChannelRoute::Skip;
         }
         match self.channel.delivery() {
@@ -764,13 +765,14 @@ impl ClaudeRemoteHub {
             }
             None => false,
         };
-        let pr_links = match &source.path {
+        let (pr_links, recorded) = match &source.path {
             Some(path) if has_transcript => {
                 self.refresh_transcript_scan(terminal_id, PathBuf::from(path))
                     .await
             }
-            _ => Vec::new(),
+            _ => Default::default(),
         };
+        let run = run_info(source.path.as_deref(), recorded, info.status_line.take());
 
         let terminals = self.terminals.lock();
         let terminal = terminals.get(terminal_id);
@@ -798,6 +800,7 @@ impl ClaudeRemoteHub {
             startup_dialog: info.startup_dialog,
             startup_text: info.startup_text,
             foreground_command: info.foreground_command.filter(|_| report_foreground),
+            run,
         })
     }
 
@@ -819,14 +822,14 @@ impl ClaudeRemoteHub {
         self.bump_state_version();
     }
 
-    /// Read the `pr-link` and `turn_duration` records appended to the pane's
-    /// transcript since the last read, end a turn Claude recorded as over, and
-    /// return its pull requests. A failed read keeps the known ones.
+    /// Read the records appended to the pane's transcript since the last read,
+    /// end a turn Claude recorded as over, and return its pull requests and
+    /// what the session runs with. A failed read keeps the known ones.
     async fn refresh_transcript_scan(
         self: &Arc<Self>,
         terminal_id: &str,
         path: PathBuf,
-    ) -> Vec<ApiClaudePrLink> {
+    ) -> (Vec<ApiClaudePrLink>, ApiClaudeRunInfo) {
         let from = self
             .terminals
             .lock()
@@ -835,7 +838,7 @@ impl ClaudeRemoteHub {
         let read_path = path.clone();
         let read = tokio::task::spawn_blocking(move || scan_transcript(&read_path, from)).await;
 
-        let (links, visible_change, turn_over) = {
+        let (found, visible_change, turn_over) = {
             let mut terminals = self.terminals.lock();
             let terminal = terminals.entry(terminal_id.to_string()).or_default();
             let changed = match read {
@@ -856,7 +859,8 @@ impl ClaudeRemoteHub {
                 terminal.turn_ended_by_transcript = true;
                 ended
             });
-            (terminal.scan.links(&path), changed && in_state, turn_over)
+            let found = (terminal.scan.links(&path), terminal.scan.run(&path));
+            (found, changed && in_state, turn_over)
         };
         if let Some((cancelled, prompt_to_type)) = turn_over {
             cancelled.into_iter().for_each(OpenDialog::cancel);
@@ -867,7 +871,7 @@ impl ClaudeRemoteHub {
         } else if visible_change {
             self.bump_state_version();
         }
-        links
+        found
     }
 
     fn spawn_transcript_scan(self: &Arc<Self>, terminal_id: String, path: String) {
@@ -1276,7 +1280,7 @@ impl ClaudeRemoteHub {
         expect_ok(
             self.run(RemoteCommand::PastePath {
                 terminal_id: terminal_id.to_string(),
-                text: text.to_string(),
+                text: ready_for_enter(text),
             })
             .await?,
         )?;
@@ -1393,6 +1397,51 @@ impl Drop for PollGuard<'_> {
 
 fn is_slash_command(prompt: &str) -> bool {
     prompt.trim_start().starts_with('/')
+}
+
+/// `prompt` with a space after it when it ends in the mention of a file
+/// (`@path`), or of a command after other text. Claude's picker stays open on
+/// one the text ends with, and would take the Enter.
+fn ready_for_enter(prompt: &str) -> String {
+    let last = prompt.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let picks = last.starts_with('@') || (last.starts_with('/') && last.len() < prompt.trim_start().len());
+    format!("{prompt}{}", if picks { " " } else { "" })
+}
+
+/// Whether the prompt attaches an uploaded file (`@<path>`). Claude reads such a
+/// mention only in a prompt typed into it, not in one from the channel.
+fn mentions_upload(prompt: &str) -> bool {
+    prompt.split_whitespace().any(|word| {
+        word.strip_prefix('@')
+            .and_then(|path| Path::new(path).file_name()?.to_str())
+            .is_some_and(|name| name.starts_with(UPLOAD_FILE_PREFIX))
+    })
+}
+
+/// What the session of `transcript` runs with. Claude's status line knows the
+/// size of the context window and hears of a new model or effort before the
+/// next reply records it, so it wins where it speaks of this session; the
+/// permission mode is only ever in the transcript.
+fn run_info(
+    transcript: Option<&str>,
+    recorded: ApiClaudeRunInfo,
+    status_line: Option<ClaudeStatusLine>,
+) -> ApiClaudeRunInfo {
+    // By file name, the session's id: the same file may be reached by two paths.
+    let session = |path: &str| Path::new(path).file_name().map(ToOwned::to_owned);
+    let Some(said) = status_line
+        .filter(|line| transcript.and_then(session) == session(&line.transcript_path))
+        .map(|line| line.run)
+    else {
+        return recorded;
+    };
+    ApiClaudeRunInfo {
+        model: said.model.or(recorded.model),
+        effort: said.effort.or(recorded.effort),
+        permission_mode: recorded.permission_mode,
+        context_tokens: said.context_tokens.or(recorded.context_tokens),
+        context_window: said.context_window,
+    }
 }
 
 fn runs_claude(info: &ClaudeTerminalInfo) -> bool {
@@ -2476,6 +2525,51 @@ mod tests {
         assert_eq!(pty.recv().await.as_deref(), Some("paste t1 /compact"));
         assert_eq!(pty.recv().await.as_deref(), Some("enter t1"));
         assert!(poll.await.expect("poll finished").is_empty());
+    }
+
+    #[test]
+    fn a_prompt_that_ends_in_a_mention_leaves_it() {
+        assert_eq!(ready_for_enter("read @src/main.rs"), "read @src/main.rs ");
+        assert_eq!(ready_for_enter("then /commit"), "then /commit ");
+        assert_eq!(ready_for_enter("/compact"), "/compact");
+        assert_eq!(ready_for_enter("read @src/main.rs now"), "read @src/main.rs now");
+    }
+
+    #[test]
+    fn only_a_mention_of_an_upload_must_be_typed() {
+        assert!(mentions_upload("what is @/tmp/okena-remote-paste-1f-0.png on?"));
+        assert!(!mentions_upload("what is /tmp/okena-remote-paste-1f-0.png on?"));
+        assert!(!mentions_upload("read @/tmp/other.png, not okena-remote-paste-1f"));
+    }
+
+    #[test]
+    fn the_status_line_wins_only_for_its_own_session() {
+        let recorded = ApiClaudeRunInfo {
+            model: Some("claude-opus-5-6".into()),
+            effort: Some("low".into()),
+            permission_mode: Some("plan".into()),
+            context_tokens: Some(10),
+            context_window: None,
+        };
+        let line = |transcript: &str| ClaudeStatusLine {
+            transcript_path: transcript.into(),
+            run: ApiClaudeRunInfo {
+                model: Some("claude-sonnet-5-6".into()),
+                context_window: Some(1_000_000),
+                ..Default::default()
+            },
+        };
+        let run = |status| run_info(Some("/a/s1.jsonl"), recorded.clone(), status);
+        assert_eq!(run(None), recorded);
+        assert_eq!(run(Some(line("/a/s2.jsonl"))), recorded);
+        assert_eq!(
+            run(Some(line("/link/s1.jsonl"))),
+            ApiClaudeRunInfo {
+                model: Some("claude-sonnet-5-6".into()),
+                context_window: Some(1_000_000),
+                ..recorded.clone()
+            }
+        );
     }
 
     #[tokio::test]

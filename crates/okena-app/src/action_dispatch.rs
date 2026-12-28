@@ -1446,10 +1446,12 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
             terminal_id,
             cost_usd,
             transcript_path,
+            run,
         } => ActionRequest::AgentUsageReport {
             terminal_id: s(&terminal_id),
             cost_usd,
             transcript_path,
+            run,
         },
         ActionRequest::AgentRestart { project_id } => ActionRequest::AgentRestart {
             project_id: s(&project_id),

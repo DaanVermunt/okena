@@ -3,6 +3,18 @@ use gpui::{Action, AnyView, App, AsKeystroke, KeyBinding, KeyContext, Keymap, Ke
 use gpui_component::tooltip::Tooltip;
 use serde::{Deserialize, Serialize};
 
+/// The key context of a pane whose terminal is hidden behind a view of its
+/// host's, such as the chat on an agent.
+pub const HOSTED_PANE_CONTEXT: &str = "HostedPane";
+
+/// Whether the keyboard is in a pane of a layout, whatever that pane shows.
+pub fn in_pane(window: &Window) -> bool {
+    window
+        .context_stack()
+        .iter()
+        .any(|context| context.contains("TerminalPane") || context.contains(HOSTED_PANE_CONTEXT))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShortcutPlatform {

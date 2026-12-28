@@ -22,6 +22,8 @@ okena-markdown = { path = "../okena-markdown" }
 okena-services = { path = "../okena-services" }
 # Wireframe images in the agent studio arrive base64 over the action API.
 base64 = "0.22"
+# Pasted images in a format Claude does not read are sent as PNG.
+image = { version = "0.25", default-features = false, features = ["bmp", "ico", "png", "pnm", "tiff"] }
 
 # View crates
 okena-views-git = { path = "../okena-views-git" }

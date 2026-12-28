@@ -28,6 +28,16 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
         }
     }
 
+    /// The shortcuts mean something else in a hosted view's text box, such as
+    /// indenting, when there is no zoom to move through.
+    pub(super) fn navigate_zoom_or_pass(&self, forward: bool, cx: &mut Context<Self>) {
+        if self.hosted_view(cx).is_some() && !self.is_zoomed(cx) {
+            cx.propagate();
+        } else {
+            self.navigate_zoom(forward, cx);
+        }
+    }
+
     pub(super) fn render_zoom_header(&self, cx: &Context<Self>) -> impl IntoElement {
         let project = self.workspace.read(cx).project(&self.project_id);
         let title = self

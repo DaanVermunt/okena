@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use okena_core::claude_remote::{
-    ApiClaudeEntry, ApiClaudePrLink, ApiClaudePromptOrigin, ApiClaudeSubagent,
+    ApiClaudeEntry, ApiClaudePrLink, ApiClaudePromptOrigin, ApiClaudeRunInfo, ApiClaudeSubagent,
 };
 use serde::Deserialize;
 
@@ -238,8 +238,8 @@ fn open_transcript(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, len))
 }
 
-/// The pull requests one transcript records and when its last turn ended,
-/// kept up to date by reading only what was appended since the previous read.
+/// The pull requests one transcript records, when its last turn ended and what
+/// the session runs with, kept up to date by reading only what was appended since the previous read.
 #[derive(Debug, Default)]
 pub(super) struct TranscriptScan {
     path: Option<PathBuf>,
@@ -249,13 +249,17 @@ pub(super) struct TranscriptScan {
     links: HashMap<String, ApiClaudePrLink>,
     /// The newest `turn_duration` record, in ms since the epoch.
     turn_ended_ms: Option<u64>,
+    /// From the last reply and the last recorded permission mode.
+    run: ApiClaudeRunInfo,
 }
 
-/// The `pr-link` and `turn_duration` records of a byte range of a transcript.
+/// What [`TranscriptScan`] keeps, from a byte range of a transcript.
 #[derive(Debug)]
 pub(super) struct TranscriptScanRead {
     links: Vec<ApiClaudePrLink>,
     turn_ended_ms: Option<u64>,
+    /// Without a field the range says nothing about.
+    run: ApiClaudeRunInfo,
     /// Byte offset just past the last complete line read.
     end: u64,
     /// The file was shorter than the requested start, so it was read from the
@@ -285,10 +289,16 @@ impl TranscriptScan {
             changed = !self.links.is_empty();
             self.links.clear();
             self.turn_ended_ms = None;
+            self.run = ApiClaudeRunInfo::default();
             self.path = Some(path.to_path_buf());
         }
         self.offset = read.end;
         self.turn_ended_ms = self.turn_ended_ms.max(read.turn_ended_ms);
+        let run = &mut self.run;
+        run.model = read.run.model.or(run.model.take());
+        run.effort = read.run.effort.or(run.effort.take());
+        run.permission_mode = read.run.permission_mode.or(run.permission_mode.take());
+        run.context_tokens = read.run.context_tokens.or(run.context_tokens);
         for link in read.links {
             changed |= self.insert(link);
         }
@@ -301,6 +311,16 @@ impl TranscriptScan {
     pub(super) fn turn_ended_ms(&self, path: &Path) -> Option<u64> {
         self.turn_ended_ms
             .filter(|_| self.path.as_deref() == Some(path))
+    }
+
+    /// What the session of `path` runs with, by its own records; empty unless
+    /// the scan follows it.
+    pub(super) fn run(&self, path: &Path) -> ApiClaudeRunInfo {
+        if self.path.as_deref() == Some(path) {
+            self.run.clone()
+        } else {
+            ApiClaudeRunInfo::default()
+        }
     }
 
     /// Newest first; empty unless the scan follows `path`.
@@ -345,8 +365,7 @@ impl TranscriptScan {
     }
 }
 
-/// Read the `pr-link` and `turn_duration` records in the complete lines from
-/// `from` on, or from the start when the file is now shorter than `from`.
+/// Read what [`TranscriptScan`] keeps from the complete lines from `from` on, or from the start when the file is now shorter than `from`.
 pub(super) fn scan_transcript(path: &Path, from: u64) -> io::Result<TranscriptScanRead> {
     let (mut file, len) = open_transcript(path)?;
     let restarted = len < from;
@@ -356,6 +375,9 @@ pub(super) fn scan_transcript(path: &Path, from: u64) -> io::Result<TranscriptSc
 
     let mut links = Vec::new();
     let mut turn_ended_ms = None;
+    // Only the last of each counts, so only those are parsed.
+    let mut last_reply = None;
+    let mut last_mode = None;
     let mut end = start;
     let mut line = Vec::new();
     loop {
@@ -370,6 +392,16 @@ pub(super) fn scan_transcript(path: &Path, from: u64) -> io::Result<TranscriptSc
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
+        if text.contains(r#""type":"assistant""#)
+            && text.contains(r#""usage""#)
+            && !text.contains(r#""isSidechain":true"#)
+            // An error Claude Code wrote in the model's place.
+            && !text.contains(r#""model":"<synthetic>""#)
+        {
+            last_reply = Some(text.to_string());
+        } else if text.contains(r#""type":"permission-mode""#) {
+            last_mode = Some(text.to_string());
+        }
         if !text.contains(r#""pr-link""#)
             && !text.contains(r#""turn_duration""#)
             && !text.contains(INTERRUPT_MARKER)
@@ -390,9 +422,30 @@ pub(super) fn scan_transcript(path: &Path, from: u64) -> io::Result<TranscriptSc
     Ok(TranscriptScanRead {
         links,
         turn_ended_ms,
+        run: run_info(last_reply.as_deref(), last_mode.as_deref()),
         end,
         restarted,
     })
+}
+
+/// What a session runs with, from the line of its last reply and that of its
+/// last recorded permission mode.
+fn run_info(reply: Option<&str>, mode: Option<&str>) -> ApiClaudeRunInfo {
+    let parse = |line: &str| serde_json::from_str::<serde_json::Value>(line).ok();
+    let reply = reply.and_then(parse).unwrap_or_default();
+    let mode = mode.and_then(parse).unwrap_or_default();
+    let text = |value: &serde_json::Value, at: &str| {
+        value.pointer(at).and_then(|v| v.as_str()).map(str::to_string)
+    };
+    ApiClaudeRunInfo {
+        model: text(&reply, "/message/model"),
+        effort: text(&reply, "/effort"),
+        permission_mode: text(&mode, "/permissionMode"),
+        context_tokens: reply
+            .pointer("/message/usage")
+            .and_then(ApiClaudeRunInfo::context_tokens_of),
+        context_window: None,
+    }
 }
 
 /// `<session>.jsonl` → `<session>/subagents`, where Claude Code keeps one
@@ -1833,6 +1886,60 @@ mod tests {
             timestamp_ms("2026-01-01T11:00:00.000Z")
         );
         assert_eq!(scan_state.turn_ended_ms(Path::new("/other.jsonl")), None);
+    }
+
+    #[test]
+    fn the_scan_keeps_what_the_session_runs_with() {
+        let reply = |model: &str, effort: &str, read: u64| {
+            line(json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "effort": effort,
+                "message": {
+                    "role": "assistant",
+                    "model": model,
+                    "content": [{"type": "text", "text": "hi"}],
+                    "usage": {
+                        "input_tokens": 4,
+                        "cache_creation_input_tokens": 6,
+                        "cache_read_input_tokens": read,
+                        "output_tokens": 500,
+                    },
+                },
+            }))
+        };
+        let mode = |mode: &str| line(json!({"type": "permission-mode", "permissionMode": mode}));
+        let text = mode("default")
+            + &reply("claude-opus-5-6", "high", 990)
+            + &mode("plan")
+            + &reply("<synthetic>", "low", 0);
+        let mut file = write_file(&text);
+
+        let mut scan_state = TranscriptScan::default();
+        scan(&mut scan_state, file.path());
+        let first = ApiClaudeRunInfo {
+            model: Some("claude-opus-5-6".into()),
+            effort: Some("high".into()),
+            permission_mode: Some("plan".into()),
+            context_tokens: Some(1000),
+            context_window: None,
+        };
+        assert_eq!(scan_state.run(file.path()), first);
+
+        // The next read holds only a reply: the mode stands.
+        file.write_all(reply("claude-sonnet-5-6", "low", 1990).as_bytes())
+            .expect("write");
+        scan(&mut scan_state, file.path());
+        assert_eq!(
+            scan_state.run(file.path()),
+            ApiClaudeRunInfo {
+                model: Some("claude-sonnet-5-6".into()),
+                effort: Some("low".into()),
+                context_tokens: Some(2000),
+                ..first
+            }
+        );
+        assert_eq!(scan_state.run(Path::new("/other.jsonl")), ApiClaudeRunInfo::default());
     }
 
     #[test]

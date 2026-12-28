@@ -5,7 +5,9 @@ use crate::terminal::backend::TerminalBackend;
 use crate::theme::{ThemeColors, theme};
 use crate::ui::tokens::{ui_text_md, ui_text_ms, ui_text_sm, ui_text_xl};
 use crate::views::layout::layout_container::LayoutContainer;
+use crate::views::agent_chat::{AgentChat, OpensTerminal};
 use crate::views::layout::pane_drag::PaneMoveState;
+use crate::views::layout::pane_view::{PaneView, PaneViews};
 use crate::views::layout::split_pane::ActiveDrag;
 use crate::workspace::request_broker::RequestBroker;
 use crate::workspace::settings::HeaderDensity;
@@ -17,6 +19,8 @@ use gpui::*;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use okena_views_git::git_header::GitHeader;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::views::panels::hook_panel::HookPanel;
@@ -199,9 +203,12 @@ pub struct ProjectColumn {
     /// Whether the info panel showed in the last frame: what the shortcut
     /// flips.
     info_showing: bool,
-    /// The chat view of a session whose agent is Claude, built on first use
-    /// and rebuilt when the agent's terminal changes.
-    chat: Option<Entity<crate::views::agent_chat::AgentChat>>,
+    /// The chat on each pane of a session where Claude runs, by terminal id,
+    /// built when first shown. Kept while the terminals show, with what was
+    /// typed in it.
+    chats: HashMap<String, Entity<AgentChat>>,
+    /// Which of them the panes show in place of their screens.
+    pane_views: Entity<PaneViews>,
 }
 
 /// Drag payload for arranging an agent's column in the Agents overview.
@@ -305,6 +312,7 @@ impl ProjectColumn {
                 container.refresh_terminal_titles(ids, cx)
             });
         }
+        self.sync_chats(cx);
         cx.notify();
     }
 
@@ -330,7 +338,11 @@ impl ProjectColumn {
         // — without this observer remote git-status updates (branch, ahead/behind,
         // diff stats) never reach the header chip and go stale. Services don't
         // hit this because ServicePanel already observes the workspace.
-        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        cx.observe(&workspace, |this, _, cx| {
+            this.sync_chats(cx);
+            cx.notify();
+        })
+        .detach();
 
         let initial_service_height = workspace
             .read(cx)
@@ -432,67 +444,93 @@ impl ProjectColumn {
             info_expanded: false,
             info_full: false,
             info_showing: false,
-            chat: None,
+            chats: HashMap::new(),
+            pane_views: cx.new(|_| PaneViews::default()),
         }
     }
 
-    /// The terminal a chat can read: a session's agent pane, when Claude
-    /// runs there and the column can reach the daemon.
-    fn chat_terminal(&self, project: &ProjectData) -> Option<String> {
+    /// The terminals a chat can read: the panes of a session where Claude
+    /// runs, when the column can reach the daemon.
+    fn claude_terminals(&self, project: &ProjectData, cx: &App) -> Vec<String> {
         if info_kind(project) != InfoKind::Agent || self.info_panel_ctx.is_none() {
-            return None;
+            return Vec::new();
         }
-        let layout = project.layout.as_ref()?;
-        let id = layout.agent_terminal_id().or_else(|| layout.visible_terminal_id())?;
-        let title = self.terminals.lock().get(&id).and_then(|t| t.title());
-        (project.terminal_agent(&id, title.as_deref())?.as_str() == "claude").then_some(id)
+        let Some(layout) = project.layout.as_ref() else {
+            return Vec::new();
+        };
+        let agent = layout.agent_terminal_id().or_else(|| layout.visible_terminal_id());
+        let ws = self.workspace.read(cx);
+        layout
+            .collect_terminal_ids()
+            .into_iter()
+            .filter(|id| {
+                // Beside the agent's own pane, only the daemon knows what was
+                // started in a shell.
+                ws.terminal_agent(&self.project_id, id) == Some("claude")
+                    || (agent.as_ref() == Some(id) && {
+                        let title = self.terminals.lock().get(id).and_then(|t| t.title());
+                        project.terminal_agent(id, title.as_deref()).as_deref() == Some("claude")
+                    })
+            })
+            .collect()
     }
 
-    /// The chat on `terminal_id`, built when there is none for it yet.
-    fn ensure_chat(
-        &mut self,
-        terminal_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<crate::views::agent_chat::AgentChat>> {
-        let client = self.info_panel_ctx.as_ref()?.client.clone();
-        let wanted = okena_transport::client::strip_prefix(terminal_id, client.connection_id());
-        if let Some(chat) = &self.chat
-            && chat.read(cx).terminal_id() == wanted
-        {
-            return Some(chat.clone());
-        }
-        let project_dir = self
-            .workspace
-            .read(cx)
-            .project(&self.project_id)
-            .map(|p| p.path.clone());
-        let chat = cx.new(|cx| {
-            crate::views::agent_chat::AgentChat::new(client, terminal_id, project_dir, cx)
-        });
-        self.chat = Some(chat.clone());
-        Some(chat)
-    }
-
-    /// Whether this column shows its chat: the user's pick, else the setting.
+    /// Whether this column shows its chats: the user's pick, else the setting.
     fn chat_on(&self, cx: &App) -> bool {
         crate::views::agent_chat::view_choice(&self.project_id, cx)
             .unwrap_or_else(|| crate::settings::settings(cx).agent_chat_by_default)
     }
 
-    /// The chat to show in place of the pane tree, when this column shows one.
-    fn chat_view(&mut self, project: &ProjectData, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let terminal = self.chat_terminal(project);
-        if terminal.is_none() {
-            self.chat = None;
+    /// Give the panes where Claude runs their chat, or their screen back.
+    fn sync_chats(&mut self, cx: &mut Context<Self>) {
+        let ws = self.workspace.read(cx);
+        let Some(project) = ws.project(&self.project_id) else {
+            return;
+        };
+        let project_dir = project.path.clone();
+        let terminals: Vec<_> = self
+            .claude_terminals(project, cx)
+            .into_iter()
+            .map(|id| {
+                let activity = ws.agent_activity(&self.project_id, &id);
+                (id, activity)
+            })
+            .collect();
+        self.chats.retain(|id, _| terminals.iter().any(|(kept, _)| kept == id));
+        let mut views = HashMap::new();
+        if self.chat_on(cx)
+            && let Some(client) = self.info_panel_ctx.as_ref().map(|ctx| ctx.client.clone())
+        {
+            for (id, activity) in terminals {
+                let chat = self
+                    .chats
+                    .entry(id.clone())
+                    .or_insert_with(|| {
+                        let chat = cx.new(|cx| AgentChat::new(client.clone(), &id, Some(project_dir.clone()), cx));
+                        cx.subscribe(&chat, |this, _, _: &OpensTerminal, cx| this.set_chat_on(false, cx)).detach();
+                        chat
+                    })
+                    .clone();
+                chat.update(cx, |chat, cx| chat.set_pane_activity(activity, cx));
+                let focus = {
+                    let chat = chat.downgrade();
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        if let Some(chat) = chat.upgrade() {
+                            chat.update(cx, |chat, cx| chat.focus(window, cx));
+                        }
+                    })
+                };
+                views.insert(id, PaneView { view: chat.into(), focus });
+            }
         }
-        if !self.chat_on(cx) {
-            return None;
-        }
-        let terminal = terminal?;
-        let chat = self.ensure_chat(&terminal, cx)?;
-        let activity = self.workspace.read(cx).agent_activity(&self.project_id, &terminal);
-        chat.update(cx, |chat, cx| chat.set_pane_activity(activity, cx));
-        Some(div().size_full().min_h_0().child(chat).into_any_element())
+        self.pane_views.update(cx, |panes, cx| panes.set(views, cx));
+    }
+
+    /// Show the chats (`true`) or the terminals.
+    fn set_chat_on(&mut self, chat: bool, cx: &mut Context<Self>) {
+        crate::views::agent_chat::set_view_choice(&self.project_id, chat, cx);
+        self.sync_chats(cx);
+        cx.notify();
     }
 
     /// Identifies which window-scoped slot on the shared `Workspace` this
@@ -1040,6 +1078,7 @@ impl ProjectColumn {
             let terminals = self.terminals.clone();
             let active_drag = self.active_drag.clone();
             let pane_move = self.pane_move.clone();
+            let pane_views = self.pane_views.clone();
             let action_dispatcher = self.action_dispatcher.clone();
             let window_id = self.window_id;
 
@@ -1056,6 +1095,7 @@ impl ProjectColumn {
                     terminals,
                     active_drag,
                     pane_move,
+                    pane_views,
                     action_dispatcher,
                     crate::views::tips::new_tip_card,
                     cx,
@@ -1824,7 +1864,7 @@ impl ProjectColumn {
 
         // Chat or terminal, for a session whose agent is Claude: one pill,
         // the side showing raised.
-        let chat_switch: Option<AnyElement> = self.chat_terminal(project).map(|_| {
+        let chat_switch: Option<AnyElement> = (!self.claude_terminals(project, cx).is_empty()).then(|| {
             let chat_on = self.chat_on(cx);
             let side = |id: &'static str, icon: &'static str, label: &'static str, on: bool, tip: &'static str| {
                 h_flex()
@@ -1863,15 +1903,13 @@ impl ProjectColumn {
                 .child(
                     side("chat-switch-chat", "icons/agent-claude.svg", "Chat", chat_on, "The conversation, readable")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            crate::views::agent_chat::set_view_choice(&this.project_id, true, cx);
-                            cx.notify();
+                            this.set_chat_on(true, cx)
                         })),
                 )
                 .child(
                     side("chat-switch-terminal", "icons/terminal.svg", "Terminal", !chat_on, "The agent's terminal")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            crate::views::agent_chat::set_view_choice(&this.project_id, false, cx);
-                            cx.notify();
+                            this.set_chat_on(false, cx)
                         })),
                 )
                 .into_any_element()
@@ -2399,6 +2437,9 @@ impl Render for ProjectColumn {
                 // initiating client's optimistic tracker — same pair the sidebar
                 // row reads for its "Closing…" label.
                 let is_closing = project.is_closing || workspace.is_project_closing(&project.id);
+                // Before the panes are built, so they open on the right view.
+                self.sync_chats(cx);
+                let workspace = self.workspace.read(cx);
                 let content_kind = column_content(&project, is_closing);
                 // Reconciled once per frame, before the header reads it, so
                 // the toggle and the body always agree.
@@ -2436,14 +2477,10 @@ impl Render for ProjectColumn {
                     // place of it when the column is too narrow for both.
                     ColumnContent::Layout if show_info => {
                         let path = project.path.clone();
-                        let chat_project = project.clone();
                         self.render_with_info(
                             &project,
                             true,
                             move |this, cx| {
-                                if let Some(chat) = this.chat_view(&chat_project, cx) {
-                                    return Some(chat);
-                                }
                                 this.ensure_layout_container(path, cx);
                                 this.layout_container.clone().map(|container| {
                                     AnyView::from(container)
@@ -2462,7 +2499,6 @@ impl Render for ProjectColumn {
                         cx,
                     ),
                     ColumnContent::Layout => {
-                        let chat = self.chat_view(&project, cx);
                         self.ensure_layout_container(project.path.clone(), cx);
 
                         div()
@@ -2470,14 +2506,11 @@ impl Render for ProjectColumn {
                             .flex_1()
                             .min_h_0()
                             .overflow_hidden()
-                            .when_some(chat, |d, chat| d.child(chat))
-                            .when(!self.chat_on(cx) || self.chat.is_none(), |d| {
-                                d.when_some(self.layout_container.clone(), |d, container| {
-                                    d.child(
-                                        AnyView::from(container)
-                                            .cached(StyleRefinement::default().size_full()),
-                                    )
-                                })
+                            .when_some(self.layout_container.clone(), |d, container| {
+                                d.child(
+                                    AnyView::from(container)
+                                        .cached(StyleRefinement::default().size_full()),
+                                )
                             })
                             .into_any_element()
                     }

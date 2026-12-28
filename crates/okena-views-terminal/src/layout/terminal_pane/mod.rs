@@ -15,6 +15,7 @@ use search_bar::{SearchBar, SearchBarEvent};
 pub use content::TerminalContent;
 
 use crate::ActionDispatch;
+use crate::layout::pane_view::{PaneView, PaneViews};
 use crate::terminal_view_settings;
 use gpui::*;
 use okena_terminal::TerminalsRegistry;
@@ -47,6 +48,8 @@ pub struct TerminalPane<D: ActionDispatch> {
     // Child views
     content: Entity<TerminalContent>,
     search_bar: Entity<SearchBar>,
+    /// What the host shows in panes in place of their screens, if it may.
+    views: Option<Entity<PaneViews>>,
 
     // Focus
     focus_handle: FocusHandle,
@@ -121,6 +124,7 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
             terminals,
             content,
             search_bar,
+            views: None,
             focus_handle,
             pending_focus: false,
             minimized,
@@ -141,6 +145,18 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
         pane.start_idle_check_loop(cx);
 
         pane
+    }
+
+    /// Let the host show a view of its own here, as `views` says.
+    pub(super) fn with_views(mut self, views: Entity<PaneViews>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&views, |_, _, cx| cx.notify()).detach();
+        self.views = Some(views);
+        self
+    }
+
+    /// The host's view shown in place of this pane's screen.
+    fn hosted_view(&self, cx: &App) -> Option<PaneView> {
+        self.views.as_ref()?.read(cx).get(self.terminal_id.as_deref()?).cloned()
     }
 
     fn handle_search_bar_event(

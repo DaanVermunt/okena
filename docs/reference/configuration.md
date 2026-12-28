@@ -656,7 +656,7 @@ refuse to overwrite a file changed externally while the dialog was open.
 
 Bindings without a `context` are global. Adding a context limits the binding to when that UI element is focused:
 
-- `"TerminalPane"` -- only when a terminal pane has focus
+- `"TerminalPane"` -- only when a terminal pane has focus. Shortcuts for the layout (split, tab, close, focus mode, next pane) then also work in a pane that shows a Claude chat
 - `"SearchBar"` -- only when the search bar has focus
 - `"Sidebar"` -- only when the sidebar has focus
 - `"!TerminalPane"` -- everywhere except inside a terminal pane (how `FocusIslandSearch` shares `Cmd+F` with the terminal's `Search`)

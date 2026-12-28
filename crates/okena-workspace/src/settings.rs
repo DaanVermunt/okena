@@ -1193,6 +1193,9 @@ pub struct AppSettings {
     /// Each column's Chat | Terminal switch overrides it for that session.
     #[serde(default)]
     pub agent_chat_by_default: bool,
+    /// Edit the chat's message with vim keys. A box still opens in insert mode.
+    #[serde(default)]
+    pub agent_chat_vim: bool,
 
     // Font settings
     /// Terminal font size (default: 14.0)
@@ -1704,6 +1707,7 @@ impl Default for AppSettings {
             agent_panel_pins: default_agent_panel_pins(),
             color_tinted_background: false,
             agent_chat_by_default: false,
+            agent_chat_vim: false,
             font_size: default_font_size(),
             font_family: default_font_family(),
             line_height: default_line_height(),
@@ -3221,6 +3225,7 @@ mod tests {
         "spaces",
         "agent_panel_pins",
         "agent_chat_by_default",
+        "agent_chat_vim",
         "active_space",
         "harness",
         "harness_files",

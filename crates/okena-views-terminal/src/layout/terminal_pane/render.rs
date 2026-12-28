@@ -9,7 +9,8 @@ use crate::actions::{
     ResetZoom, ScrollDown, ScrollUp, Search, SearchNext, SearchPrev, SendAndNextAgent, SendBacktab, SendEscape,
     SendTab, SplitHorizontal, SplitVertical, ToggleFullscreen, ToggleUnread, ZoomIn, ZoomOut,
 };
-use crate::layout::navigation::NavigationDirection;
+use crate::layout::navigation::{NavigationDirection, register_pane_bounds};
+use crate::layout::pane_view::{HOSTED_PANE_CONTEXT, PaneView};
 use crate::terminal_view_settings;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -18,6 +19,132 @@ use okena_workspace::state::SplitDirection;
 
 use super::TerminalPane;
 
+impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
+    /// What acts on the pane's place in the layout, whatever the pane shows.
+    fn layout_actions(&self, pane: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        pane
+            .on_action(cx.listener(|this, _: &SplitVertical, _window, cx| {
+                this.handle_split(SplitDirection::Vertical, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitHorizontal, _window, cx| {
+                this.handle_split(SplitDirection::Horizontal, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddTab, _window, cx| {
+                this.handle_add_tab(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTerminal, _window, cx| {
+                this.handle_close(cx);
+            }))
+            .on_action(cx.listener(|this, _: &MinimizeTerminal, _window, cx| {
+                this.handle_minimize(cx);
+            }))
+            .on_action(cx.listener(|this, _: &DetachTerminal, _window, cx| {
+                this.handle_detach(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleUnread, _window, cx| {
+                this.handle_toggle_unread(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
+                this.handle_navigation(NavigationDirection::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
+                this.handle_navigation(NavigationDirection::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
+                this.handle_navigation(NavigationDirection::Up, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
+                this.handle_navigation(NavigationDirection::Down, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusNextTerminal, window, cx| {
+                this.handle_sequential_navigation(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevTerminal, window, cx| {
+                this.handle_sequential_navigation(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFullscreen, _window, cx| {
+                let is_fullscreen = this.focus_manager.read(cx).has_fullscreen();
+                if is_fullscreen {
+                    if let Some(ref dispatcher) = this.action_dispatcher {
+                        dispatcher.dispatch(
+                            crate::layout::header_actions::exit_zoom_request(&this.project_id),
+                            cx,
+                        );
+                    }
+                } else {
+                    this.handle_fullscreen(cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &FullscreenNextTerminal, _window, cx| {
+                    this.navigate_zoom_or_pass(true, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &FullscreenPrevTerminal, _window, cx| {
+                    this.navigate_zoom_or_pass(false, cx);
+                }),
+            )
+    }
+
+    /// The pane with a view of the host's in it: none of the terminal's keys
+    /// or mouse, or what is typed there would reach the terminal too.
+    fn hosted_pane(
+        &self,
+        pane: Stateful<Div>,
+        hosted: &PaneView,
+        border: Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (window_id, project_id, layout_path) =
+            (self.window_id, self.project_id.clone(), self.layout_path.clone());
+        let focus_handle = self.focus_handle.clone();
+        self.layout_actions(pane.key_context(HOSTED_PANE_CONTEXT), cx)
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.focus_in_layout(cx)))
+            .when(!self.minimized && !self.detached, |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .relative()
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    register_pane_bounds(
+                                        window_id,
+                                        project_id,
+                                        layout_path,
+                                        bounds,
+                                        Some(focus_handle),
+                                    )
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(hosted.view.clone())
+                        .children(border),
+                )
+            })
+    }
+
+    /// Make this the layout's focused pane.
+    fn focus_in_layout(&self, cx: &mut Context<Self>) {
+        let project_id = self.project_id.clone();
+        let layout_path = self.layout_path.clone();
+        let workspace = self.workspace.clone();
+        self.focus_manager.update(cx, |fm, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_focused_terminal(fm, project_id, layout_path, cx);
+            });
+            cx.notify();
+        });
+    }
+}
+
 impl<D: ActionDispatch + Send + Sync> Render for TerminalPane<D> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
@@ -25,30 +152,36 @@ impl<D: ActionDispatch + Send + Sync> Render for TerminalPane<D> {
         // Refresh search results if terminal content changed (scroll, new output)
         self.search_bar
             .update(cx, |bar, cx| bar.refresh_if_needed(cx));
-        if self.minimized || self.detached {
+        let hosted = self.hosted_view(cx);
+        if self.minimized || self.detached || hosted.is_some() {
             self.deregister_resize_viewer(cx);
         }
 
         let focus_handle = self.focus_handle.clone();
+        // A hosted view has the keyboard in a box of its own, inside the pane.
+        let has_focus = match &hosted {
+            Some(_) => focus_handle.contains_focused(window, cx),
+            None => focus_handle.is_focused(window),
+        };
         let id_suffix = self.id_suffix();
 
         let is_modal = {
             let fm = self.focus_manager.read(cx);
             let is_modal = fm.is_modal();
-            let search_active = self.search_bar.read(cx).is_active();
+            let search_active = hosted.is_none() && self.search_bar.read(cx).is_active();
 
             if !search_active && !is_modal {
                 if let Some(focused) = fm.focused_terminal_state()
                     && focused.project_id == self.project_id
                     && focused.layout_path == self.layout_path
-                    && !focus_handle.is_focused(window)
+                    && !has_focus
                 {
                     self.pending_focus = true;
                 }
 
                 if let Some(ref tid) = self.terminal_id
                     && fm.is_terminal_fullscreened(&self.project_id, tid)
-                    && !focus_handle.is_focused(window)
+                    && !has_focus
                 {
                     self.pending_focus = true;
                 }
@@ -56,13 +189,23 @@ impl<D: ActionDispatch + Send + Sync> Render for TerminalPane<D> {
             is_modal
         };
 
-        let search_active = self.search_bar.read(cx).is_active();
+        let search_active = hosted.is_none() && self.search_bar.read(cx).is_active();
         if self.pending_focus && self.terminal.is_some() && !search_active && !is_modal {
             self.pending_focus = false;
             window.focus(&self.focus_handle, cx);
         }
+        // Whoever focuses this pane means what it shows.
+        if let Some(hosted) = &hosted
+            && focus_handle.is_focused(window)
+        {
+            (hosted.focus)(window, cx);
+        }
 
-        let is_focused = window.is_window_active() && focus_handle.is_focused(window);
+        let is_focused = window.is_window_active()
+            && match &hosted {
+                Some(_) => focus_handle.contains_focused(window, cx),
+                None => focus_handle.is_focused(window),
+            };
 
         let view_settings = terminal_view_settings(cx);
         let overlay_name = self
@@ -155,48 +298,39 @@ impl<D: ActionDispatch + Send + Sync> Render for TerminalPane<D> {
             None
         };
 
-        div()
+        let pane = div()
             .id(format!("terminal-pane-main-{}", id_suffix))
             .track_focus(&focus_handle)
-            .key_context("TerminalPane")
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .bg(rgb(t.bg_primary))
+            .group("terminal-pane")
+            .relative()
+            .children(zoom_header);
+        let border = show_border.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .border_1()
+                .border_color(border_color)
+        });
+        if let Some(hosted) = &hosted {
+            return self.hosted_pane(pane, hosted, border, cx);
+        }
+
+        self.layout_actions(pane.key_context("TerminalPane"), cx)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
-                    let project_id = this.project_id.clone();
-                    let layout_path = this.layout_path.clone();
-                    let workspace = this.workspace.clone();
-                    this.focus_manager.update(cx, |fm, cx| {
-                        workspace.update(cx, |ws, cx| {
-                            ws.set_focused_terminal(fm, project_id, layout_path, cx);
-                        });
-                        cx.notify();
-                    });
+                    this.focus_in_layout(cx);
                 }),
             )
-            .on_action(cx.listener(|this, _: &SplitVertical, _window, cx| {
-                this.handle_split(SplitDirection::Vertical, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SplitHorizontal, _window, cx| {
-                this.handle_split(SplitDirection::Horizontal, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AddTab, _window, cx| {
-                this.handle_add_tab(cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseTerminal, _window, cx| {
-                this.handle_close(cx);
-            }))
-            .on_action(cx.listener(|this, _: &MinimizeTerminal, _window, cx| {
-                this.handle_minimize(cx);
-            }))
             .on_action(cx.listener(|this, _: &ExportTerminalBuffer, _window, cx| {
                 this.handle_export_buffer(cx);
-            }))
-            .on_action(cx.listener(|this, _: &DetachTerminal, _window, cx| {
-                this.handle_detach(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleUnread, _window, cx| {
-                this.handle_toggle_unread(cx);
             }))
             .on_action(cx.listener(|this, _: &Copy, _window, cx| {
                 this.handle_copy(cx);
@@ -239,24 +373,6 @@ impl<D: ActionDispatch + Send + Sync> Render for TerminalPane<D> {
                     this.handle_jump_next_failed(cx);
                 }),
             )
-            .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
-                this.handle_navigation(NavigationDirection::Left, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
-                this.handle_navigation(NavigationDirection::Right, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
-                this.handle_navigation(NavigationDirection::Up, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
-                this.handle_navigation(NavigationDirection::Down, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusNextTerminal, window, cx| {
-                this.handle_sequential_navigation(true, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusPrevTerminal, window, cx| {
-                this.handle_sequential_navigation(false, window, cx);
-            }))
             .on_action(cx.listener(|this, _: &SendTab, _window, _cx| {
                 if let Some(ref terminal) = this.terminal {
                     terminal.send_tab();
@@ -319,56 +435,16 @@ impl<D: ActionDispatch + Send + Sync> Render for TerminalPane<D> {
                     ws.set_terminal_zoom(&project_id, &layout_path, 1.0, cx);
                 });
             }))
-            .on_action(cx.listener(|this, _: &ToggleFullscreen, _window, cx| {
-                let is_fullscreen = this.focus_manager.read(cx).has_fullscreen();
-                if is_fullscreen {
-                    if let Some(ref dispatcher) = this.action_dispatcher {
-                        dispatcher.dispatch(
-                            crate::layout::header_actions::exit_zoom_request(&this.project_id),
-                            cx,
-                        );
-                    }
-                } else {
-                    this.handle_fullscreen(cx);
-                }
-            }))
-            .on_action(
-                cx.listener(|this, _: &FullscreenNextTerminal, _window, cx| {
-                    this.navigate_zoom(true, cx);
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &FullscreenPrevTerminal, _window, cx| {
-                    this.navigate_zoom(false, cx);
-                }),
-            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.handle_key(event, cx);
             }))
             .on_click(cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus_handle, cx);
-                let project_id = this.project_id.clone();
-                let layout_path = this.layout_path.clone();
-                let workspace = this.workspace.clone();
-                this.focus_manager.update(cx, |fm, cx| {
-                    workspace.update(cx, |ws, cx| {
-                        ws.set_focused_terminal(fm, project_id, layout_path, cx);
-                    });
-                    cx.notify();
-                });
+                this.focus_in_layout(cx);
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_file_drop(paths, cx);
             }))
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .bg(rgb(t.bg_primary))
-            .group("terminal-pane")
-            .relative()
-            .children(zoom_header)
             .when(!self.minimized && !self.detached, |el| {
                 el.child(
                     div()
@@ -410,15 +486,7 @@ impl<D: ActionDispatch + Send + Sync> Render for TerminalPane<D> {
                                     ),
                             )
                         })
-                        .when(show_border, |el| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .border_1()
-                                    .border_color(border_color),
-                            )
-                        }),
+                        .children(border),
                 )
             })
             .when(search_active, |el: Stateful<Div>| {

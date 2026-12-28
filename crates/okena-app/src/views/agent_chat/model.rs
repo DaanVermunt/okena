@@ -2,7 +2,7 @@
 //! and session: pure, so every rule here is tested without a window.
 
 use okena_core::claude_remote::{
-    ApiClaudeDialog, ApiClaudeEntry, ApiClaudePromptOrigin, ApiClaudeSession,
+    ApiClaudeDialog, ApiClaudeEntry, ApiClaudePromptOrigin, ApiClaudeRunInfo, ApiClaudeSession,
     ApiClaudeTranscriptPage,
 };
 
@@ -65,6 +65,35 @@ pub(crate) struct ToolResult {
     pub is_error: bool,
 }
 
+/// A tool call as an opened row lists it.
+pub(crate) struct ToolLine<'a> {
+    pub name: &'a str,
+    pub summary: &'a str,
+    /// The first line of its result, and whether that is an error.
+    pub result: Option<(&'a str, bool)>,
+}
+
+impl ToolLine<'_> {
+    pub fn text(&self) -> String {
+        let result = self.result.map(|(line, _)| format!("\n{line}")).unwrap_or_default();
+        format!("{} {}{result}", self.name, self.summary)
+    }
+}
+
+pub(crate) fn tool_lines(calls: &[ToolCall]) -> Vec<ToolLine<'_>> {
+    calls
+        .iter()
+        .map(|call| ToolLine {
+            name: &call.name,
+            summary: &call.summary,
+            result: call
+                .result
+                .as_ref()
+                .and_then(|r| Some((r.text.lines().find(|l| !l.trim().is_empty())?, r.is_error))),
+        })
+        .collect()
+}
+
 /// One row of the chat.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ChatRow {
@@ -83,6 +112,31 @@ impl ChatRow {
             Self::User { key, .. } | Self::Assistant { key, .. } | Self::Tools { key, .. } => key,
         }
     }
+}
+
+/// A message without the tags Claude Code wraps pasted text in, and without
+/// the blank lines around it.
+pub(crate) fn without_paste_tags(text: &str) -> String {
+    let is_tag = |line: &str| {
+        let line = line.trim();
+        line == "</pasted_content>" || (line.starts_with("<pasted_content") && line.ends_with('>') && !line.contains("><"))
+    };
+    let lines: Vec<&str> = text.lines().filter(|line| !is_tag(line)).collect();
+    lines.join("\n").trim_matches('\n').trim_end().to_string()
+}
+
+/// A long message cut to its start, `None` when it is short enough to show
+/// whole. The brief okena opens a session with runs to pages.
+pub(crate) fn shortened(text: &str) -> Option<String> {
+    const LINES: usize = 6;
+    const CHARS: usize = 480;
+    // Some slack, so nothing folds only to hide a line or two.
+    if text.lines().count() <= LINES + 3 && text.chars().count() <= CHARS + 160 {
+        return None;
+    }
+    let start: String = text.lines().take(LINES).collect::<Vec<_>>().join("\n");
+    let start: String = start.chars().take(CHARS).collect();
+    Some(format!("{}…", start.trim_end()))
 }
 
 /// Transcript entries → chat rows. Consecutive tool calls share a row, each
@@ -281,6 +335,66 @@ pub(crate) fn has_user_message(rows: &[ChatRow], after: usize, sent: &str) -> bo
     rows.iter().skip(after).any(|row| matches!(row, ChatRow::User { text, .. } if text.trim() == sent.trim()))
 }
 
+/// A model by the name Claude goes by: `claude-opus-5-6` is "Opus 5.6". An id
+/// of another shape is shown as it is.
+pub(crate) fn model_label(id: &str) -> String {
+    let Some((_, name)) = id.rsplit_once("claude-") else {
+        return id.to_string();
+    };
+    let name = name.split(['[', '@', ':']).next().unwrap_or(name);
+    let (version, words): (Vec<&str>, Vec<&str>) = name
+        .split('-')
+        // A date says when it was released, not which it is.
+        .filter(|part| !part.is_empty() && !(part.len() == 8 && part.parse::<u32>().is_ok()))
+        .partition(|part| part.bytes().all(|b| b.is_ascii_digit()));
+    let words = words.into_iter().map(capitalized).collect::<Vec<_>>().join(" ");
+    format!("{words} {}", version.join(".")).trim().to_string()
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+pub(crate) fn effort_label(effort: &str) -> String {
+    match effort {
+        "xhigh" => "Extra high".to_string(),
+        other => capitalized(other),
+    }
+}
+
+/// A permission mode in words, `acceptEdits` as "Accept edits".
+pub(crate) fn mode_label(mode: &str) -> String {
+    let words = mode.chars().fold(String::new(), |mut words, c| {
+        if c.is_uppercase() {
+            words.push(' ');
+        }
+        words.extend(c.to_lowercase());
+        words
+    });
+    match mode {
+        "dontAsk" => "Don't ask".to_string(),
+        // What the settings and the CLI call Claude's default.
+        "default" => "Manual".to_string(),
+        _ => capitalized(&words),
+    }
+}
+
+/// How full the context is, from 0 to 1.
+pub(crate) fn context_used(run: &ApiClaudeRunInfo) -> Option<f32> {
+    let (tokens, window) = (run.context_tokens?, run.context_window.filter(|w| *w > 0)?);
+    Some((tokens as f64 / window as f64).min(1.0) as f32)
+}
+
+/// "85k": a token count at a glance.
+pub(crate) fn short_count(tokens: u64) -> String {
+    match tokens {
+        0..1_000 => tokens.to_string(),
+        1_000..999_500 => format!("{}k", (tokens + 500) / 1_000),
+        _ => format!("{:.1}M", tokens as f64 / 1e6).replace(".0M", "M"),
+    }
+}
+
 /// "12s", "3m 04s": how long the agent has been at it.
 pub(crate) fn elapsed_label(secs: u64) -> String {
     if secs < 60 {
@@ -375,9 +489,68 @@ pub(crate) struct SlashCommand {
     /// Without the slash.
     pub name: String,
     pub description: String,
-    /// It opens a picker or a screen in Claude's terminal, so the chat says
-    /// to look there.
+    /// It opens a picker or a screen in Claude's terminal, so the chat makes
+    /// way for that.
     pub in_terminal: bool,
+}
+
+/// What a message that is one of Claude's own commands does, for those that
+/// don't just run a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalCommand {
+    /// It opens a screen in the terminal.
+    OpensScreen,
+    /// Claude carries it out at once and prints a line: `/model opus`.
+    Answers,
+}
+
+impl LocalCommand {
+    pub fn of(message: &str, commands: &[SlashCommand]) -> Option<Self> {
+        let message = message.trim();
+        let (name, args) = message.split_once(char::is_whitespace).unwrap_or((message, ""));
+        let name = name.strip_prefix('/')?;
+        // Given what to do, these three need no screen.
+        if matches!(name, "model" | "effort" | "mcp") && !args.is_empty() {
+            return Some(Self::Answers);
+        }
+        commands.iter().any(|c| c.in_terminal && c.name == name).then_some(Self::OpensScreen)
+    }
+}
+
+/// What Claude's screen says about a command it was just sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommandReply {
+    /// It asks whether to switch to this model, "Yes" being selected: the
+    /// conversation is cached for the current one.
+    ConfirmModel(String),
+    /// What it printed when it was done.
+    Done(String),
+}
+
+/// Read Claude's reply to `command` off its `screen`; `None` while there is
+/// none, or one this does not know.
+pub(crate) fn command_reply(screen: &str, command: &str) -> Option<CommandReply> {
+    let lines: Vec<&str> = screen.lines().map(str::trim).collect();
+    if let Some(at) = lines.iter().rposition(|line| *line == "Switch model?") {
+        let asked = &lines[at..];
+        let model = asked
+            .iter()
+            .filter_map(|line| line.strip_prefix('❯')?.trim_start().strip_prefix("1. Yes, switch to "))
+            .next()?;
+        return asked
+            .iter()
+            .any(|line| line.starts_with("enter to confirm"))
+            .then(|| CommandReply::ConfirmModel(model.to_string()));
+    }
+    let echoed = |line: &&str| line.strip_prefix('❯').is_some_and(|said| said.trim() == command.trim());
+    let mut after = lines[lines.iter().rposition(echoed)? + 1..].iter();
+    let mut reply = after.next()?.strip_prefix('⎿')?.trim().to_string();
+    // A long one wraps, up to the blank line below it.
+    for line in after.take_while(|line| !line.is_empty()) {
+        reply.push(' ');
+        reply.push_str(line);
+    }
+    Some(CommandReply::Done(reply))
 }
 
 /// Claude Code's own commands that make sense from a chat.
@@ -386,14 +559,21 @@ const BUILTIN_COMMANDS: &[(&str, &str, bool)] = &[
     ("compact", "Summarise the conversation to free context", false),
     ("context", "Show how much context is used", false),
     ("review", "Review a pull request", false),
+    ("code-review", "Review the current changes for bugs", false),
+    ("security-review", "Review the current changes for security problems", false),
+    ("simplify", "Clean up the current changes", false),
+    ("loop", "Run a prompt again and again", false),
+    ("schedule", "Set up a task that runs in the cloud on a schedule", false),
+    ("debug", "Turn on debug logging for this session", false),
     ("init", "Write a CLAUDE.md for this project", false),
     ("todos", "List the current todo items", false),
     ("usage", "Show plan usage limits", false),
     ("export", "Export the conversation", false),
     ("model", "Pick the model", true),
+    ("effort", "Pick how much Claude thinks", true),
     ("permissions", "Allow or deny tools", true),
     ("agents", "Manage subagents", true),
-    ("mcp", "Manage MCP servers", true),
+    ("mcp", "Manage MCP servers. /mcp reconnect all runs from here", true),
     ("memory", "Edit memory files", true),
     ("resume", "Resume an earlier conversation", true),
     ("rewind", "Go back to an earlier point", true),
@@ -413,25 +593,171 @@ pub(crate) fn builtin_commands() -> Vec<SlashCommand> {
         .collect()
 }
 
-/// The commands to offer for what is typed: only while the message is a
-/// lone `/word`, those whose name starts with the word, custom commands
-/// first. At most `limit`.
-pub(crate) fn slash_suggestions<'a>(
-    input: &str,
-    commands: &'a [SlashCommand],
-    limit: usize,
-) -> Vec<&'a SlashCommand> {
-    let Some(word) = input.strip_prefix('/') else {
+/// What can follow a command: a heading, and each choice with what it means.
+type Choices = (&'static str, &'static [(&'static str, &'static str)]);
+
+/// Claude saves both as the default too; it has no way to pick for one session.
+const MODELS: Choices = (
+    "Model, for new sessions too",
+    &[
+        ("opus", "Claude Code's current Opus"),
+        ("sonnet", "Claude Code's current Sonnet"),
+        ("haiku", "Claude Code's current Haiku"),
+        ("fable", "Claude Code's current Fable"),
+        ("opus[1m]", "Opus with room for 1 million tokens"),
+        ("opusplan", "Opus to plan, Sonnet to carry it out"),
+        ("default", "What your account starts with"),
+    ],
+);
+const EFFORTS: Choices = (
+    "Effort, for new sessions too",
+    &[
+        ("low", "The quickest, for simple work"),
+        ("medium", "Less thinking than high"),
+        ("high", "More thinking, for harder work"),
+        ("xhigh", "More still"),
+        ("max", "The most, for this session only"),
+        ("auto", "What the model starts with"),
+    ],
+);
+
+pub(crate) fn choices(command: &str) -> Option<Choices> {
+    match command {
+        "model" => Some(MODELS),
+        "effort" => Some(EFFORTS),
+        _ => None,
+    }
+}
+
+/// The first word after a command that has [`choices`], with the caret at its
+/// end: the command, where the word starts, and the word. Only for a message
+/// that starts with the command, as Claude runs no other.
+pub(crate) fn choice_word(text: &str, caret: usize) -> Option<(&str, usize, &str)> {
+    let (before, after) = text.split_at_checked(caret)?;
+    let (command, word) = before.strip_prefix('/')?.split_once(' ')?;
+    (after.trim().is_empty() && !word.contains(char::is_whitespace)).then_some((command, caret - word.len(), word))
+}
+
+/// The `/word` the caret is at the end of: where its slash is, and the word.
+/// Anywhere in the message, but only as a word of its own, so not in a path.
+pub(crate) fn slash_word(text: &str, caret: usize) -> Option<(usize, &str)> {
+    let (before, after) = text.split_at_checked(caret)?;
+    if after.chars().next().is_some_and(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let start = before.rfind(char::is_whitespace).map_or(0, |at| {
+        at + before[at..].chars().next().map_or(0, char::len_utf8)
+    });
+    let word = before[start..].strip_prefix('/')?;
+    (!word.contains('/')).then_some((start, word))
+}
+
+/// The places in `commands` of those that `word` may mean, the likeliest
+/// first: names that start with it, then those with a part that does
+/// (`slack:standup` for "st"), then those that hold it, then those that hold
+/// its letters in order.
+pub(crate) fn matching_commands(word: &str, commands: &[SlashCommand]) -> Vec<usize> {
+    let word = word.to_lowercase();
+    let rank = |name: &str| {
+        let name = name.to_lowercase();
+        if name.starts_with(&word) {
+            return Some(0);
+        }
+        if name.split([':', '-', '_']).any(|part| part.starts_with(&word)) {
+            return Some(1);
+        }
+        if name.contains(&word) {
+            return Some(2);
+        }
+        let mut letters = name.chars();
+        word.chars().all(|c| letters.any(|l| l == c)).then_some(3)
+    };
+    let mut found: Vec<(u8, usize)> =
+        commands.iter().enumerate().filter_map(|(at, c)| Some((rank(&c.name)?, at))).collect();
+    found.sort();
+    found.into_iter().map(|(_, at)| at).collect()
+}
+
+/// The user's and the project's own commands, as Claude offers them: the
+/// `commands` and `skills` of the project and of `claude_dir`, then those of
+/// the plugins that are on.
+pub(crate) fn read_own_commands(
+    claude_dir: &std::path::Path,
+    project: Option<&std::path::Path>,
+) -> Vec<SlashCommand> {
+    let mut found = Vec::new();
+    let mut add = |dir: &std::path::Path, prefix: &str| {
+        let commands = read_custom_commands(&[dir.join("commands")]);
+        for mut command in commands.into_iter().chain(read_skills(&dir.join("skills"))) {
+            command.name.insert_str(0, prefix);
+            if !found.iter().any(|c: &SlashCommand| c.name == command.name) {
+                found.push(command);
+            }
+        }
+    };
+    if let Some(project) = project {
+        add(&project.join(".claude"), "");
+    }
+    add(claude_dir, "");
+    for (name, dir) in enabled_plugins(claude_dir, project) {
+        add(&dir, &format!("{name}:"));
+    }
+    found
+}
+
+/// Each folder with a `SKILL.md` is a skill named after the folder, unless it
+/// says only Claude may use it.
+fn read_skills(dir: &std::path::Path) -> Vec<SlashCommand> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut skills: Vec<SlashCommand> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let text = std::fs::read_to_string(entry.path().join("SKILL.md")).ok()?;
+            if front_matter(&text, "user-invocable").as_deref() == Some("false") {
+                return None;
+            }
+            Some(SlashCommand {
+                name: entry.file_name().to_str()?.to_string(),
+                description: command_description(&text),
+                in_terminal: false,
+            })
+        })
+        .collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
+/// The plugins that are on, by name, and the folder each is installed in.
+fn enabled_plugins(
+    claude_dir: &std::path::Path,
+    project: Option<&std::path::Path>,
+) -> Vec<(String, std::path::PathBuf)> {
+    let read = |path: &str| {
+        std::fs::read_to_string(claude_dir.join(path))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .unwrap_or_default()
+    };
+    let settings = read("settings.json");
+    let installed = read("plugins/installed_plugins.json");
+    let Some(plugins) = installed.get("plugins").and_then(|p| p.as_object()) else {
         return Vec::new();
     };
-    if word.chars().any(char::is_whitespace) {
-        return Vec::new();
-    }
-    let word = word.to_lowercase();
-    commands
+    plugins
         .iter()
-        .filter(|c| c.name.to_lowercase().starts_with(&word))
-        .take(limit)
+        .filter(|(id, _)| {
+            settings.get("enabledPlugins").and_then(|on| on.get(id.as_str())?.as_bool()) != Some(false)
+        })
+        .filter_map(|(id, installs)| {
+            let here = installs.as_array()?.iter().find(|install| {
+                // Installed for everything, or for this project.
+                install.get("projectPath").and_then(|p| p.as_str()).is_none_or(|path| {
+                    project.is_some_and(|project| project == std::path::Path::new(path))
+                })
+            })?;
+            let name = id.split('@').next()?.to_string();
+            Some((name, here.get("installPath")?.as_str()?.into()))
+        })
         .collect()
 }
 
@@ -470,32 +796,78 @@ pub(crate) fn read_custom_commands(dirs: &[std::path::PathBuf]) -> Vec<SlashComm
     out
 }
 
+/// The value of `key` in a Markdown file's front matter, on one line or as a
+/// block below it.
+fn front_matter(text: &str, key: &str) -> Option<String> {
+    let mut lines = text.strip_prefix("---")?.lines().skip(1).take_while(|line| line.trim() != "---");
+    let value = lines.find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?.trim();
+    if !value.is_empty() && !value.starts_with(['>', '|']) {
+        return Some(value.trim_matches(['"', '\'']).to_string());
+    }
+    let block: Vec<&str> = lines.take_while(|line| line.starts_with(' ')).map(str::trim).collect();
+    Some(block.join(" "))
+}
+
 fn command_description(text: &str) -> String {
     let mut lines = text.lines();
     if text.starts_with("---") {
-        lines.next();
-        for line in lines.by_ref() {
-            if line.trim() == "---" {
-                break;
-            }
-            if let Some(value) = line.strip_prefix("description:") {
-                return value.trim().trim_matches('"').to_string();
-            }
+        if let Some(description) = front_matter(text, "description").filter(|d| !d.is_empty()) {
+            return description;
         }
+        let _ = lines.by_ref().skip(1).find(|line| line.trim() == "---");
     }
     lines
         .map(|l| l.trim().trim_start_matches('#').trim())
         .find(|l| !l.is_empty())
         .unwrap_or("Custom command")
-        .chars()
-        .take(90)
-        .collect()
+        .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn what_claude_runs_with_reads_as_words() {
+        for (id, label) in [
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-opus-5-6[1m]", "Opus 5.6"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("claude-3-5-sonnet-20241022", "Sonnet 3.5"),
+            ("us.anthropic.claude-sonnet-5-6", "Sonnet 5.6"),
+            ("glm-4.7", "glm-4.7"),
+        ] {
+            assert_eq!(model_label(id), label);
+        }
+        for (mode, label) in [
+            ("default", "Manual"),
+            ("acceptEdits", "Accept edits"),
+            ("bypassPermissions", "Bypass permissions"),
+            ("dontAsk", "Don't ask"),
+            ("auto", "Auto"),
+        ] {
+            assert_eq!(mode_label(mode), label);
+        }
+        assert_eq!(effort_label("high"), "High");
+        assert_eq!(effort_label("xhigh"), "Extra high");
+        for (count, label) in [(812, "812"), (84_532, "85k"), (999_700, "1M"), (1_250_000, "1.2M")] {
+            assert_eq!(short_count(count), label);
+        }
+    }
+
+    #[test]
+    fn the_context_has_a_share_only_when_its_size_is_known() {
+        let run = |tokens, window| ApiClaudeRunInfo {
+            context_tokens: tokens,
+            context_window: window,
+            ..Default::default()
+        };
+        assert_eq!(context_used(&run(Some(50_000), Some(200_000))), Some(0.25));
+        assert_eq!(context_used(&run(Some(300_000), Some(200_000))), Some(1.0));
+        assert_eq!(context_used(&run(Some(50_000), None)), None);
+        assert_eq!(context_used(&run(None, Some(200_000))), None);
+    }
 
     fn user(uuid: &str, text: &str) -> ApiClaudeEntry {
         ApiClaudeEntry::User {
@@ -668,16 +1040,118 @@ mod tests {
     }
 
     #[test]
-    fn suggestions_follow_a_lone_slash_word() {
+    fn a_slash_word_is_found_where_the_caret_is() {
+        assert_eq!(slash_word("/", 1), Some((0, "")));
+        assert_eq!(slash_word("do it like /du", 14), Some((11, "du")));
+        assert_eq!(slash_word("één\n/co", 9), Some((6, "co")));
+        assert_eq!(slash_word("/co now", 3), Some((0, "co")));
+        assert_eq!(slash_word("/co now", 7), None, "past the word");
+        assert_eq!(slash_word("/compact", 3), None, "inside the word");
+        assert_eq!(slash_word("see /usr/bin", 12), None, "a path");
+        assert_eq!(slash_word("and/or", 6), None);
+    }
+
+    #[test]
+    fn a_choice_is_the_first_word_after_the_command_itself() {
+        assert_eq!(choice_word("/model ", 7), Some(("model", 7, "")));
+        assert_eq!(choice_word("/model op", 9), Some(("model", 7, "op")));
+        assert_eq!(choice_word("/model", 6), None);
+        assert_eq!(choice_word("/model op x", 11), None);
+        assert_eq!(choice_word("/model op x", 9), None);
+        assert_eq!(choice_word("try /model op", 13), None, "Claude would not run it");
+    }
+
+    #[test]
+    fn a_command_that_says_what_to_do_opens_no_screen() {
         let commands = builtin_commands();
-        let names = |input: &str| {
-            slash_suggestions(input, &commands, 8).iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+        let of = |message: &str| LocalCommand::of(message, &commands);
+        for message in ["/model", "/effort ", "/mcp", "/config", "/resume abc"] {
+            assert_eq!(of(message), Some(LocalCommand::OpensScreen), "{message}");
+        }
+        for message in ["/model opus", "/effort high", "/mcp reconnect all"] {
+            assert_eq!(of(message), Some(LocalCommand::Answers), "{message}");
+        }
+        for message in ["/compact", "/clear", "use /model opus", "hello"] {
+            assert_eq!(of(message), None, "{message}");
+        }
+    }
+
+    /// Claude Code 2.1.352's own screens.
+    #[test]
+    fn claudes_reply_to_a_command_is_read_off_its_screen() {
+        let asks = "❯ hi there\n\n⏺ pong\n\n▔▔▔▔▔▔▔▔\n  Switch model?\n  \
+            Your next response will be slower and use more tokens\n\n  \
+            This conversation is cached for the current model. Switching to Opus 5.5 means the full history gets re-read.\n\n  \
+            ❯ 1. Yes, switch to Opus 5.5\n    2. No, go back\n\n  enter to confirm · esc to cancel\n";
+        let model = |name: &str| Some(CommandReply::ConfirmModel(name.into()));
+        let done = |said: &str| Some(CommandReply::Done(said.into()));
+        assert_eq!(command_reply(asks, "/model opus"), model("Opus 5.5"));
+        // On "No", Enter would not mean yes.
+        let on_no = asks.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+        assert_eq!(command_reply(&on_no, "/model opus"), None);
+
+        let kept = "❯ /model opus\n  ⎿  Kept model as Sonnet 5.5\n\n────\n❯\n────\n";
+        assert_eq!(command_reply(kept, "/model opus"), done("Kept model as Sonnet 5.5"));
+        assert_eq!(command_reply(kept, "/model haiku"), None);
+        let wrapped = "❯ /effort high\n  ⎿  Set effort level to high (saved as your\n     default for new sessions)\n\n❯\n";
+        assert_eq!(
+            command_reply(wrapped, "/effort high"),
+            done("Set effort level to high (saved as your default for new sessions)")
+        );
+        // Sent again and still in the box: the reply above is to the last one.
+        let again = format!("{kept}❯ /model opus\n────\n");
+        assert_eq!(command_reply(&again, "/model opus"), None);
+    }
+
+    #[test]
+    fn commands_are_matched_loosely_and_the_likeliest_first() {
+        let commands: Vec<SlashCommand> =
+            ["debug", "slack:standup", "schedule", "duplicate-detection", "clear", "stats"]
+                .map(|name| SlashCommand { name: name.into(), description: String::new(), in_terminal: false })
+                .into();
+        let names = |word: &str| -> Vec<&str> {
+            matching_commands(word, &commands).into_iter().map(|at| commands[at].name.as_str()).collect()
         };
-        assert_eq!(names("/com"), ["compact"]);
-        assert!(names("/").len() == 8, "a bare slash offers the first few");
-        assert!(names("/compact now").is_empty(), "arguments end the offer");
-        assert!(names("compact").is_empty());
-        assert_eq!(names("/MO"), ["model"]);
+        assert_eq!(names("du"), ["duplicate-detection", "slack:standup", "schedule", "debug"]);
+        assert_eq!(names("ST"), ["stats", "slack:standup"]);
+        assert_eq!(names("").len(), commands.len());
+        assert!(names("xyz").is_empty());
+    }
+
+    #[test]
+    fn skills_and_plugins_are_offered_as_claude_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("home/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: >\n  Tidy up\n  the code\n---\nBody");
+        write("home/skills/hidden/SKILL.md", "---\nuser-invocable: false\n---\nBody");
+        write("project/.claude/skills/tidy/SKILL.md", "---\ndescription: Ours\n---\n");
+        write("on/commands/standup.md", "---\ndescription: Stand up\n---\n");
+        write("off/commands/no.md", "No");
+        write("other/commands/no.md", "No");
+        write("home/settings.json", r#"{"enabledPlugins":{"slack@x":true,"off@x":false}}"#);
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        write(
+            "home/plugins/installed_plugins.json",
+            &json!({"plugins": {
+                "slack@x": [{"installPath": at("on")}],
+                "off@x": [{"installPath": at("off")}],
+                "other@x": [{"installPath": at("other"), "projectPath": "/elsewhere"}],
+            }})
+            .to_string(),
+        );
+        let list = |project: Option<&std::path::Path>| -> Vec<(String, String)> {
+            read_own_commands(&dir.path().join("home"), project)
+                .into_iter()
+                .map(|c| (c.name, c.description))
+                .collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(list(None), [pair("tidy", "Tidy up the code"), pair("slack:standup", "Stand up")]);
+        assert_eq!(list(Some(&dir.path().join("project")))[0], pair("tidy", "Ours"));
     }
 
     #[test]
@@ -690,5 +1164,20 @@ mod tests {
         let found = read_custom_commands(&[dir.path().to_path_buf()]);
         let pairs: Vec<_> = found.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect();
         assert_eq!(pairs, [("git:sync", "Sync the branch"), ("ship", "Ship it")]);
+    }
+
+    #[test]
+    fn only_a_long_message_folds() {
+        assert_eq!(shortened("one\ntwo"), None);
+        assert_eq!(shortened(&"line\n".repeat(9)), None);
+        assert_eq!(shortened(&"line\n".repeat(30)).unwrap().lines().count(), 6);
+        assert_eq!(shortened(&"é".repeat(2000)).unwrap().chars().count(), 481);
+    }
+
+    #[test]
+    fn pasted_text_shows_without_its_tags() {
+        assert_eq!(without_paste_tags("\n\n<pasted_content id=\"3ae4\">\nhello\n  there\n</pasted_content>\n"), "hello\n  there");
+        assert_eq!(without_paste_tags("look:\n<pasted_content id=\"1\">\nx\n</pasted_content>\nfix it"), "look:\nx\nfix it");
+        assert_eq!(without_paste_tags("the <pasted_content> tag"), "the <pasted_content> tag");
     }
 }

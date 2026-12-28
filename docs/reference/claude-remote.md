@@ -31,24 +31,52 @@ channel attached; `claude_sessions` in `GET /v1/state`) or has an open dialog
   drawer rows show the agent state and the count of open dialogs, and the
   drawer's **Chat** pill opens a terminal straight in the chat. A project with
   an open dialog is listed under Needs attention.
-- **Desktop**: an agent session whose agent pane runs `claude` gets a
+- **Desktop**: an agent session with a pane that runs `claude` gets a
   **Chat | Terminal** switch in its column's header. It opens on the terminal,
   or on the chat with Settings → General → **Open Claude Agents in Chat View**
   (`agent_chat_by_default`); the switch overrides that per session, and the
   pick stays while the app runs, also when the session goes out of view and
-  comes back. Prompts
-  show as bubbles, Claude's text as Markdown with a Copy button on each reply
-  and each code block, and consecutive tool calls fold into one line ("Read 3
+  comes back. The chat takes the place of the screen in each pane of the
+  session where Claude runs; the pane keeps its header, and splits, tabs, focus
+  mode, dragging and their shortcuts work as they do with terminals
+  (`okena-views-terminal/src/layout/pane_view.rs`). None of the chat's keys
+  reach the terminal. Prompts
+  show in a hairline box (a long one, such as the session's brief, folds to
+  its start), Claude's text as Markdown with a copy button on each reply and
+  each code block under the pointer, and consecutive tool calls fold into one
+  line ("Read 3
   files, ran 1 command") that opens to each call and its result's first line.
-  A status line says whether Claude is working, ready or waiting, and which
-  subagents run. `AskUserQuestion` dialogs are cards with option buttons (a
+  The line under the message box says when Claude waits for you, what is
+  queued and which subagents run, and what Claude runs with: how full its
+  context is, the model, the effort and the permission mode
+  ([Run info](#run-info)). A copied picture or image file pastes into the box
+  as an **Image** chip, among the text and edited like a letter; the pointer on
+  it shows the picture, there and in the sent message. It is uploaded when the
+  message goes ([Attached files](#attached-files)). A line at the end of the chat says what a
+  working Claude is doing. The box takes vim keys with Settings → General →
+  **Vim Mode** (`agent_chat_vim`), and names the mode whenever it is not
+  insert; Esc or Ctrl+C leaves a mode, and only Esc interrupts Claude. `AskUserQuestion` dialogs are cards with option buttons (a
   lone single-choice question is answered on click), permission prompts have
   Allow / Always allow / Deny. Enter sends; a prompt sent mid-turn says it was
-  queued; **Interrupt** (or Esc) sends Escape to the pane. Typing `/` offers
-  Claude's commands and, when the daemon is on this machine, the user's and
-  the project's own (`~/.claude/commands`, `<project>/.claude/commands`);
-  Tab completes the first. Commands that open a picker in Claude (`/model`,
-  `/config`, …) say to switch to the terminal. It polls `…/transcript` and
+  queued; **Interrupt** (or Esc) sends Escape to the pane. Typing `/`, anywhere in
+  the message, offers commands in a menu at the cursor, narrowed loosely by what
+  follows it, with the selected one's description beside it: Claude's own and,
+  when the daemon is on this machine, the `commands` and `skills` of the project
+  and the user, and of their enabled plugins (`slack:standup`). Up and Down (or
+  Ctrl+P and Ctrl+N) select, Enter or Tab takes it, Esc closes the menu.
+  After `/model` and `/effort` the menu goes on with their choices, which Claude
+  saves for new sessions too. For those two and `/mcp`, given an argument, the
+  chat reads the pane's screen until Claude has answered, shows the line it
+  printed, and sends nothing else meanwhile. (Without an answer in two seconds it
+  resizes the pane once, so that Claude draws it all again: a restarted daemon
+  has only what was drawn since.) When Claude asks to confirm a model
+  switch (the conversation is cached for the current one), the chat shows that
+  as a card, whose buttons press Enter or Escape in the pane if it still asks.
+  A command that opens a screen in Claude (`/mcp`, `/config`, …) turns the
+  session to **Terminal**. The conversation is selected with the mouse, across
+  messages and opened tool calls (two clicks for a word, three for a line, Shift
+  to extend), and copied with the copy shortcut, lists with their markers; folded
+  tool calls are left out. It polls `…/transcript` and
   `GET /v1/claude/terminals/{id}` every 1.2 s
   (`okena-app/src/views/agent_chat/`). It needs no setting: the transcript is
   found as in [Finding a pane's conversation](#finding-a-panes-conversation),
@@ -186,7 +214,7 @@ answering a dialog never does.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/claude/terminals/{id}?probe_foreground=` | Session: `session_id`, `hooks_attached`, `busy`, open `dialogs`, `running_subagents`, `pr_links`, `startup_dialog`, `startup_text`, `foreground_command` |
+| `GET /v1/claude/terminals/{id}?probe_foreground=` | Session: `session_id`, `hooks_attached`, `busy`, open `dialogs`, `running_subagents`, `pr_links`, `startup_dialog`, `startup_text`, `foreground_command`, `run` ([Run info](#run-info)) |
 | `GET /v1/claude/sessions/{session_id}` | The session of the pane that runs it, same shape as above (`terminal_id` names the pane); `404` when no pane does |
 | `GET /v1/claude/terminals/{id}/transcript?cursor=&before=&session_id=&agent_id=` | Transcript page, see [Transcript](#transcript) |
 | `GET /v1/claude/terminals/{id}/subagents` | The session's subagents, see [Subagents](#subagents) |
@@ -281,6 +309,30 @@ slash-command parsing and attachments for channel prompts, so a prompt starting
 with `/` always goes through the pane. A command that opens a picker (`/model`
 without an argument) can be answered only in the terminal. **Interrupt** sends
 Escape to the pane.
+
+### Attached files
+
+A prompt attaches a file by mentioning it: `POST /v1/files/upload` stores it on
+the daemon's host as `okena-remote-paste-…`, and the prompt holds `@<path>`.
+Claude then gets an image as a picture, without a tool call. It reads mentions
+only in what is typed, so a prompt with a mention of an uploaded file skips the
+channel, like a slash command. Claude's picker stays open on a mention that ends
+the prompt (`@path`, or `/command` after other text) and takes the Enter, so the
+daemon types a space after one.
+
+## Run info
+
+`run` in a session says what Claude runs with; a field is absent while unknown.
+
+| Field | From |
+|---|---|
+| `model`, `effort` | Okena's status line, else the transcript's last reply |
+| `context_tokens` | the same: the input, cached or not, of the last reply |
+| `context_window` | Okena's status line only, so a `claude` Okena did not launch has none |
+| `permission_mode` | the transcript, where Claude records it with each prompt: a switch shows after the next one |
+
+The status line counts only while it speaks of the pane's current transcript.
+It is held in memory: after a daemon restart it returns with Claude's next step.
 
 ## Dialogs
 

@@ -91,10 +91,7 @@ pub(crate) fn render_action_buttons<D: ActionDispatch + Send + Sync>(
         let path = terminal_layout_path.clone();
         let terminal_id = terminal_id.clone();
         move |window: &Window, cx: &App| {
-            window
-                .context_stack()
-                .iter()
-                .any(|context| context.contains("TerminalPane"))
+            okena_ui::shortcuts::in_pane(window)
                 && focus_manager.read(cx).is_focused(&project_id, &path)
                 && workspace
                     .read(cx)

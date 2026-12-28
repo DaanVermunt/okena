@@ -11,6 +11,7 @@ pub mod layout_container;
 pub mod navigation;
 mod new_terminal_menu;
 pub mod pane_drag;
+pub mod pane_view;
 pub mod split_pane;
 pub mod start_page;
 mod tabs;
