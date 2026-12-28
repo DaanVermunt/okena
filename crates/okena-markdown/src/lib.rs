@@ -4,6 +4,7 @@
 //!
 //! Parses markdown content and renders it as GPUI elements.
 
+mod copy;
 mod parser;
 mod render;
 mod style;
@@ -14,6 +15,7 @@ use gpui::*;
 use okena_core::selection::SelectionState;
 use types::Node;
 
+pub use style::CODE_FONT;
 pub use style::DOC_MAX_WIDTH;
 
 /// Type alias for markdown selection (1D character offset).
@@ -32,7 +34,8 @@ pub struct MarkdownTextRun {
 }
 
 impl MarkdownTextRun {
-    pub(crate) fn new(
+    /// `text`, laid out as `layout`, whose first character is at `start_offset`.
+    pub fn new(
         layout: TextLayout,
         text: impl Into<SharedString>,
         start_offset: usize,
