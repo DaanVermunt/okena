@@ -41,8 +41,10 @@ use serde::Serialize;
 /// Programs no sweep or removal ever signals, matched by [`ProtectedNames`].
 ///
 /// - `okena`: Okena itself (`okena`, `okena-daemon`, `Okena.app`, …).
-/// - `claude`, `codex`: the AI coding agents Okena integrates with. An agent
-///   working in a checkout is the user's session, not a leftover.
+/// - `claude`, `codex`, `copilot`, `opencode`, `agy`/`antigravity`, `grok`
+///   (and `cursor-agent`, through `cursor`): the AI coding agents Okena
+///   integrates with. An agent working in a checkout is the user's session,
+///   not a leftover.
 /// - `docker`, `dockerd`, `com.docker` (Docker Desktop's `com.docker.*`
 ///   helpers, everything in `Docker.app`): containers are stopped through
 ///   Compose, never by signalling the CLI or the VM.
@@ -57,6 +59,11 @@ pub const BUILTIN_PROTECTED_NAMES: &[&str] = &[
     "okena",
     "claude",
     "codex",
+    "copilot",
+    "opencode",
+    "agy",
+    "antigravity",
+    "grok",
     "docker",
     "dockerd",
     "com.docker",
@@ -107,7 +114,17 @@ pub const BUILTIN_PROTECTED_NAMES: &[&str] = &[
 /// Protected programs whose ancestors are protected too: a shell that runs
 /// `okena worktree rm` (or an agent) from inside the checkout being removed
 /// must survive the removal it asked for.
-const DRIVER_PROCESS_NAMES: &[&str] = &["okena", "claude", "codex"];
+const DRIVER_PROCESS_NAMES: &[&str] = &[
+    "okena",
+    "claude",
+    "codex",
+    "copilot",
+    "opencode",
+    "agy",
+    "antigravity",
+    "cursor-agent",
+    "grok",
+];
 
 /// The program names a sweep or removal must not signal:
 /// [`BUILTIN_PROTECTED_NAMES`] plus the user's extra names
@@ -1146,6 +1163,22 @@ mod tests {
         assert!(!builtin().protects(&vault));
         // The built-ins stay on with extras configured.
         assert!(names.protects(&proc_(14, 1, "okena", None)));
+    }
+
+    #[test]
+    fn every_agent_okena_knows_is_protected_with_its_ancestors() {
+        for agent in okena_core::agents::AGENT_COMMANDS
+            .iter()
+            .copied()
+            .chain(["antigravity", "grok"])
+        {
+            let process = proc_(10, 1, agent, None);
+            assert!(builtin().protects(&process), "{agent}");
+            assert!(
+                matches_any(&process, DRIVER_PROCESS_NAMES.iter().copied()),
+                "{agent}"
+            );
+        }
     }
 
     #[test]

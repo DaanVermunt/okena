@@ -22,7 +22,9 @@ stopped, and the periodic sweep does not run.
 - Other users' processes: the snapshot only reads the current user's.
 - Protected programs: the built-in names, plus the names in
   `process_sweep.protected_names`. Built in:
-  - Okena and the agents it integrates with: `okena`, `claude`, `codex`;
+  - Okena and the agents it integrates with: `okena`, `claude`, `codex`,
+    `copilot`, `opencode`, `agy`, `antigravity`, `grok` (and `cursor-agent`,
+    through `cursor`);
   - Docker: `docker`, `dockerd`, `com.docker` (Docker Desktop's helpers);
   - terminal multiplexers and session holders: `tmux`, `tmate`, `screen`,
     `zellij`, `dtach`, `abduco`. Their server keeps the cwd it was first
@@ -45,7 +47,7 @@ stopped, and the periodic sweep does not run.
   and `docker-compose`, `code` matches `Code Helper (Plugin)`, a user's `vault`
   matches `vault` and `vault-agent`, but not `vaultwarden`. Paths elsewhere in
   `argv` do not count, so a dev server in `~/code/okena-wt/x` is not protected.
-- The ancestors of an `okena`, `claude` or `codex` process, such as the shell
+- The ancestors of an `okena` or agent process, such as the shell
   that ran `okena worktree rm` from inside the checkout. Ancestors of other
   protected programs are not protected.
 - Processes attached to a live terminal session: the process has a controlling
