@@ -105,6 +105,11 @@ shown verbatim.
   Every colour is a theme colour with an alpha (`CardEmphasis` in
   `okena-views-sidebar/src/agent_card.rs`), so light and dark themes rank the
   same way.
+- **Part** — a small mark before an agent's name in the Agents list
+  (`AgentPart`): a pencil for the agent that owns or writes a spec, the network
+  icon for an orchestrator (**Builder** on hover when it builds a spec or
+  project), a robot for a worker, which an orchestrator started or which has a
+  ticket another agent gave it. A thread on its own has none.
 - **Switcher (`Cmd+P`)** — the active space's agent sessions in the Agents
   list's order and headings (`Sidebar::agent_outline`, the same order Next
   Agent steps through), then projects and closed sessions; it opens on the
