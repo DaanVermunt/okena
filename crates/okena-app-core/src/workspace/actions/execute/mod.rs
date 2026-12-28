@@ -872,6 +872,9 @@ pub fn execute_action(
             project_id,
             started_by,
         } => project::set_started_by(ws, project_id, started_by, cx),
+        ActionRequest::AgentSetOrchestrator { project_id, on } => {
+            project::set_orchestrator(ws, project_id, on, cx)
+        }
         ActionRequest::ReorderWorktree {
             parent_id,
             worktree_id,
@@ -1520,7 +1523,6 @@ pub fn execute_action(
         | ActionRequest::Factory { .. }
         | ActionRequest::FactoryTool { .. }
         | ActionRequest::FleetCuratorTool { .. }
-        | ActionRequest::ProjectRunStart { .. }
         | ActionRequest::ProjectRunStatus { .. }
         | ActionRequest::ProjectRunControl { .. } => {
             ActionResult::Err("the supervisor is handled by the daemon".to_string())

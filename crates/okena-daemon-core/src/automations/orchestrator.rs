@@ -66,6 +66,13 @@ impl Engine {
     ) -> Result<Value, String> {
         let tool = Tool::from_name(tool).ok_or_else(|| format!("unknown tool `{tool}`"))?;
         let caller_session = self.session_of_terminal(terminal_id);
+        // An agent that starts another runs it from then on.
+        if tool == Tool::StartSession
+            && let Some(me) = caller_session.as_deref()
+            && !self.is_orchestrator(me)
+        {
+            self.promote_itself(config, me)?;
+        }
         let (caller, peer_caller) = self.caller_info(config, caller_session.as_deref());
         if tool == Tool::CloseSessions {
             // Checked per session: a batch may hold some the caller owns and
@@ -238,7 +245,7 @@ impl Engine {
                     PeerCallerRole::Session => {
                         return Err(format!(
                             "okena_{} from another machine is only for that machine's \
-                             orchestrator or an active project run's lead. Nothing was done.",
+                             orchestrator or a builder. Nothing was done.",
                             tool.name()
                         ));
                     }
@@ -249,7 +256,7 @@ impl Engine {
                     && !works_on_any_ticket(&target, &caller.run_tickets)
                 {
                     return Err(format!(
-                        "a run lead may only steer sessions working on tickets of its own run; \
+                        "a builder may only steer sessions working on its own tickets; \
                          `{}` is not among them. Nothing was done.",
                         target.name
                     ));
@@ -301,8 +308,14 @@ impl Engine {
                 );
             }
         }
+        let leads = caller_session.is_some_and(|id| {
+            let ws = self.workspace.lock();
+            ws.project(id)
+                .and_then(|p| p.agent.as_ref())
+                .is_some_and(|a| a.is_orchestrator())
+        });
         (
-            Caller::Session,
+            if leads { Caller::Lead } else { Caller::Session },
             PeerCaller {
                 machine,
                 name,
@@ -372,8 +385,8 @@ impl Engine {
                                     .is_some_and(|me| self.owns_led_change(&target.id, me)));
                         if !in_run {
                             return Err(format!(
-                                "a run lead may only steer sessions working on tickets of its \
-                                 own run; `{}` is not among them. Nothing was done.",
+                                "a builder may only steer sessions working on its own \
+                                 tickets; `{}` is not among them. Nothing was done.",
                                 target.name
                             ));
                         }
@@ -2147,6 +2160,7 @@ pub(super) mod tests {
             hook_runner: None,
             state: Default::default(),
             state_path: None,
+            build_due: None,
         };
         engine.state.orchestrator.session = Some("orch".into());
         (engine, rx)
@@ -2289,7 +2303,17 @@ pub(super) mod tests {
             .unwrap_err();
         assert!(e.contains("sessions you started"), "{e}");
         // A parent stops what it started, whatever the orchestrator's mode,
-        // but starts nothing of its own.
+        // and starts no agent once a person made it a plain one.
+        {
+            let mut ws = engine.workspace.lock();
+            let mut data = ws.data().clone();
+            let lead = data.projects.iter_mut().find(|p| p.id == "lead").unwrap();
+            lead.agent = Some(
+                serde_json::from_value(json!({ "orchestrator": { "on": false, "by": "person" } }))
+                    .unwrap(),
+            );
+            *ws = Workspace::new(data);
+        }
         engine
             .orchestrator_tool(
                 &c,
@@ -2318,7 +2342,7 @@ pub(super) mod tests {
             )
             .await
             .unwrap_err();
-        assert!(e.contains("only for this machine's orchestrator"), "{e}");
+        assert_eq!(e, okena_core::harness::NOT_AN_ORCHESTRATOR);
         assert_eq!(sent.lock().len(), 3);
     }
 
@@ -2604,6 +2628,7 @@ pub(super) mod tests {
             hook_runner: None,
             state: Default::default(),
             state_path: None,
+            build_due: None,
         };
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = sent.clone();
@@ -2843,6 +2868,7 @@ pub(super) mod tests {
         run.tickets = vec![
             RunTicket {
                 adopted: false,
+                told: false,
                 issue_id: "issue-ENG-1".into(),
                 key: "ENG-1".into(),
                 title: "Title ENG-1".into(),
@@ -2865,6 +2891,7 @@ pub(super) mod tests {
             },
             RunTicket {
                 adopted: false,
+                told: false,
                 issue_id: "issue-ENG-2".into(),
                 key: "ENG-2".into(),
                 title: "Title ENG-2".into(),
@@ -3006,7 +3033,7 @@ pub(super) mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.contains("tickets of its own run"), "{err}");
+        assert!(err.contains("its own tickets"), "{err}");
         assert!(
             !peer_b.sent.lock()[before..]
                 .iter()
