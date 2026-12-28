@@ -181,7 +181,7 @@ fn collect_captures(
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, src);
     while let Some(m) = matches.next() {
-        for cap in m.captures {
+        for cap in m.captures() {
             if let Some(color) = names
                 .get(cap.index as usize)
                 .and_then(|name| palette.color(name))
@@ -210,7 +210,7 @@ fn collect_code_blocks(
     while let Some(m) = matches.next() {
         let mut lang = "";
         let mut content_range: Option<(usize, usize)> = None;
-        for cap in m.captures {
+        for cap in m.captures() {
             match names.get(cap.index as usize).copied() {
                 Some("language") => {
                     let r = cap.node.byte_range();

@@ -5711,6 +5711,7 @@ mod gpui_tests {
             start_page: Some(okena_core::api::StartPage {
                 id: id.into(),
                 cwd: "/srv/p1".into(),
+                artifact: None,
             }),
             terminal_id: None,
             minimized: false,

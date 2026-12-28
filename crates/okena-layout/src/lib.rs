@@ -87,6 +87,32 @@ impl LayoutNode {
             _ => None,
         }
     }
+    /// The id of the pane showing the artifact at `url`, if a tab has it open.
+    pub fn find_artifact_pane(&self, url: &str) -> Option<&str> {
+        match self {
+            Self::Terminal { start_page, .. } => start_page
+                .as_ref()
+                .filter(|page| page.artifact.as_ref().is_some_and(|a| a.url == url))
+                .map(|page| page.id.as_str()),
+            Self::Split { children, .. } | Self::Tabs { children, .. } => {
+                children.iter().find_map(|c| c.find_artifact_pane(url))
+            }
+        }
+    }
+
+    /// Whether an artifact is on screen: open, and not behind another tab.
+    pub fn shows_artifact(&self) -> bool {
+        match self {
+            Self::Terminal { start_page, .. } => {
+                start_page.as_ref().is_some_and(|p| p.artifact.is_some())
+            }
+            Self::Split { children, .. } => children.iter().any(Self::shows_artifact),
+            Self::Tabs {
+                children,
+                active_tab,
+            } => children.get(*active_tab).is_some_and(Self::shows_artifact),
+        }
+    }
 
     pub fn pending_agent_resume(&self) -> Option<&okena_core::agent_session::AgentSession> {
         match self {
@@ -1385,6 +1411,29 @@ impl LayoutNode {
 #[cfg(test)]
 mod tests {
     use super::{LayoutNode, SplitDirection};
+
+    #[test]
+    fn an_artifact_behind_another_tab_is_not_on_screen() {
+        let artifact = LayoutNode::new_start_page(okena_core::api::StartPage {
+            id: "page".into(),
+            cwd: String::new(),
+            artifact: Some(Box::new(okena_core::api::ArtifactPage {
+                title: "Report".into(),
+                url: "https://example.com".into(),
+                revision: 1,
+            })),
+        });
+        let tabs = |active_tab| LayoutNode::Tabs {
+            children: vec![LayoutNode::new_terminal(), artifact.clone()],
+            active_tab,
+        };
+        assert!(!tabs(0).shows_artifact());
+        assert!(tabs(1).shows_artifact());
+        assert_eq!(
+            tabs(0).find_artifact_pane("https://example.com"),
+            Some("page")
+        );
+    }
 
     #[test]
     fn fresh_layouts_and_api_mirrors_do_not_inherit_pending_resumes() {
@@ -2892,6 +2941,7 @@ mod start_page_tests {
         let page = okena_core::api::StartPage {
             id: "page-one".into(),
             cwd: "/project/subdir".into(),
+            artifact: None,
         };
         let layout = LayoutNode::new_start_page(page);
         let restored: LayoutNode =

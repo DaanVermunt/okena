@@ -1006,6 +1006,7 @@ mod attention_tests {
         let page = LayoutNode::new_start_page(okena_core::api::StartPage {
             id: "page".into(),
             cwd: ".".into(),
+            artifact: None,
         });
         let layout = LayoutNode::Tabs {
             children: vec![terminal, page],

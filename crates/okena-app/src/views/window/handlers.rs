@@ -2386,6 +2386,7 @@ mod start_page_shortcut_tests {
         LayoutNode::new_start_page(okena_core::api::StartPage {
             id: id.into(),
             cwd: "project".into(),
+            artifact: None,
         })
     }
 

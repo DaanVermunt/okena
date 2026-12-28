@@ -154,13 +154,9 @@ impl TaskFilter {
             return false;
         }
         let needle = self.search.trim().to_lowercase();
-        if !needle.is_empty()
-            && !task.display_key.to_lowercase().contains(&needle)
-            && !task.title.to_lowercase().contains(&needle)
-        {
-            return false;
-        }
-        true
+        needle.is_empty()
+            || task.display_key.to_lowercase().contains(&needle)
+            || task.title.to_lowercase().contains(&needle)
     }
 
     /// Whether a project you lead or belong to, with none of your tasks,

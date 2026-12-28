@@ -71,10 +71,12 @@ fn col_x(col: usize) -> f32 {
 }
 
 fn stroke(window: &mut Window, color: u32, build: impl FnOnce(&mut PathBuilder)) {
-    let options = StrokeOptions::default()
-        .with_line_width(RAIL_W)
-        .with_line_join(lyon::path::LineJoin::Round)
-        .with_line_cap(lyon::path::LineCap::Round);
+    let options = gpui::StrokeOptions {
+        line_width: RAIL_W,
+        line_join: gpui::LineJoin::Round,
+        line_cap: gpui::LineCap::Round,
+        ..Default::default()
+    };
     let mut b = PathBuilder::stroke(px(RAIL_W)).with_style(PathStyle::Stroke(options));
     build(&mut b);
     if let Ok(path) = b.build() {

@@ -76,7 +76,7 @@ pub fn process_file(
     };
 
     let t1 = std::time::Instant::now();
-    let old_highlighted = old_content.as_deref().map(&highlight).unwrap_or_default();
+    let old_highlighted = old_content.as_deref().map(highlight).unwrap_or_default();
     log::debug!(
         "[process_file] highlight old: {:?}, lines: {}",
         t1.elapsed(),
@@ -84,7 +84,7 @@ pub fn process_file(
     );
 
     let t2 = std::time::Instant::now();
-    let new_highlighted = new_content.as_deref().map(&highlight).unwrap_or_default();
+    let new_highlighted = new_content.as_deref().map(highlight).unwrap_or_default();
     log::debug!(
         "[process_file] highlight new: {:?}, lines: {}",
         t2.elapsed(),

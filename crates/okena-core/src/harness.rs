@@ -167,6 +167,10 @@ pub enum AgentAssetKind {
     /// A task filed through okena's MCP. The task itself is on
     /// [`AgentAsset::task`].
     Task,
+    /// Something to look at: an HTML report or a web page, opened in a tab of
+    /// the session. Its [`AgentAsset::url`] is the page, or the daemon's copy
+    /// of a published file.
+    Artifact,
     #[default]
     #[serde(other)]
     Other,
@@ -179,6 +183,7 @@ impl AgentAssetKind {
             AgentAssetKind::Branch => "branch",
             AgentAssetKind::Document => "doc",
             AgentAssetKind::Task => "task",
+            AgentAssetKind::Artifact => "artifact",
             AgentAssetKind::Other => "asset",
         }
     }
@@ -733,6 +738,7 @@ mod agent_tests {
             AgentAssetKind::Branch,
             AgentAssetKind::Document,
             AgentAssetKind::Task,
+            AgentAssetKind::Artifact,
         ] {
             let j = serde_json::to_string(&k).expect("encode");
             let back: AgentAssetKind = serde_json::from_str(&j).expect("decode");

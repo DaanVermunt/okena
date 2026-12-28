@@ -721,6 +721,7 @@ mod tests {
         LayoutNode::new_start_page(okena_core::api::StartPage {
             id: id.to_string(),
             cwd: format!("/tmp/{id}"),
+            artifact: None,
         })
     }
 

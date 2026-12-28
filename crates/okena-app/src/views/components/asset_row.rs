@@ -1003,6 +1003,7 @@ fn kind_icon(kind: &AgentAssetKind) -> &'static str {
         AgentAssetKind::Branch => "icons/git-branch.svg",
         AgentAssetKind::Document => "icons/file.svg",
         AgentAssetKind::Task => "icons/bookmark.svg",
+        AgentAssetKind::Artifact => "icons/file-text.svg",
         AgentAssetKind::Other => "icons/link.svg",
     }
 }
@@ -1099,7 +1100,7 @@ fn actions(asset: &SessionAsset) -> Vec<Action> {
                 });
             }
         }
-        AgentAssetKind::Document | AgentAssetKind::Other => {
+        AgentAssetKind::Document | AgentAssetKind::Artifact | AgentAssetKind::Other => {
             if let Some(url) = link(None) {
                 out.push(Action::Open {
                     url,

@@ -1465,6 +1465,24 @@ impl VerificationRun {
 pub struct StartPage {
     pub id: String,
     pub cwd: String,
+    /// Set when the pane shows an artifact instead of offering a terminal. It
+    /// is a field here, not a pane kind of its own, so an artifact tab moves,
+    /// splits and persists the way a Start Page does, and a client that
+    /// predates it still reads the layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<Box<ArtifactPage>>,
+}
+
+/// The artifact an artifact tab shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactPage {
+    pub title: String,
+    /// A web page, or a `file://` URL of the daemon's copy of a published
+    /// file. It is what tells one artifact of a session from another.
+    pub url: String,
+    /// When it was last published, in Unix millis. A change reloads the tab.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// How long a synchronous (blocking) lifecycle hook may run before it is
@@ -4077,6 +4095,26 @@ pub enum ActionRequest {
         provider: String,
         #[serde(default)]
         scope: crate::tasks::TaskScope,
+    },
+    /// Put an artifact in a session's ARTIFACTS list: a file the agent wrote
+    /// (`path`, absolute, copied by the daemon) or a web page (`url`), exactly
+    /// one of the two. Publishing the same one again updates it, and reloads
+    /// the tabs showing it.
+    PublishArtifact {
+        project_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    /// Open the session's artifact at `url` in a new tab, beside the pane at
+    /// `beside` when given. Does nothing when a tab already shows it.
+    OpenArtifact {
+        project_id: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beside: Option<Vec<usize>>,
     },
 }
 

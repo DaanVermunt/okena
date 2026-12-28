@@ -12,6 +12,7 @@
 mod adopt;
 mod agent;
 mod agent_options;
+mod artifacts;
 mod briefs;
 mod context;
 mod doc_refine;
@@ -916,6 +917,17 @@ pub fn execute_action(
             project,
             branch,
         } => tasks::register_asset(ws, project_id, kind, title, url, project, branch, cx),
+        ActionRequest::PublishArtifact {
+            project_id,
+            title,
+            path,
+            url,
+        } => artifacts::publish(ws, project_id, title, path, url, cx),
+        ActionRequest::OpenArtifact {
+            project_id,
+            url,
+            beside,
+        } => artifacts::open(ws, focus_manager, project_id, url, beside, cx),
         ActionRequest::AgentReportStatus {
             project_id,
             status,

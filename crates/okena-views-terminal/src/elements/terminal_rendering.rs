@@ -113,6 +113,7 @@ fn same_style(left: &TextRun, right: &TextRun) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{BatchedTextLine, requires_independent_shaping};
     use gpui::{StrikethroughStyle, TextRun, UnderlineStyle, px, rgb};

@@ -164,6 +164,6 @@ impl Okena {
                 cx.new(|cx| new_root(detached_view, window, cx))
             },
         )
-        .ok();
+        .detach_and_log_err(cx);
     }
 }

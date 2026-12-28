@@ -869,11 +869,7 @@ fn main() {
         }
 
         // Create the main window
-        #[allow(
-            clippy::expect_used,
-            reason = "main window creation failing at startup leaves nothing to recover into"
-        )]
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 // On Windows, disable platform titlebar entirely for custom titlebar
                 // On macOS, use transparent titlebar with native traffic lights
@@ -918,7 +914,7 @@ fn main() {
                 app_id: Some("okena".to_string()),
                 ..okena_app::app::base_window_options()
             },
-            |window, cx| {
+            move |window, cx| {
                 // Detect initial system appearance
                 let is_dark = matches!(
                     window.appearance(),
@@ -992,12 +988,18 @@ fn main() {
 
                 cx.new(|cx| new_root(okena, window, cx))
             },
-        )
-        .expect("Failed to create main window");
-
-        if std::env::var("OKENA_ACTIVATE").is_ok() {
-            cx.activate(true);
-        }
+        );
+        cx.spawn(async move |cx| {
+            #[allow(
+                clippy::expect_used,
+                reason = "main window creation failing at startup leaves nothing to recover into"
+            )]
+            opening.await.expect("Failed to create main window");
+            if std::env::var("OKENA_ACTIVATE").is_ok() {
+                cx.update(|cx| cx.activate(true));
+            }
+        })
+        .detach();
 
     });
 }

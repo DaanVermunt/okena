@@ -10,6 +10,7 @@ okena-extensions = { path = "../okena-extensions" }
 okena-terminal = { path = "../okena-terminal" }
 okena-workspace = { path = "../okena-workspace" }
 okena-ui = { path = "../okena-ui" }
+okena-transport = { path = "../okena-transport", default-features = false, features = ["blocking-http"] }
 okena-files = { path = "../okena-files" }
 
 gpui = { workspace = true }
@@ -21,6 +22,13 @@ log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 smol = "2.0"
+
+# The web view of an artifact tab. macOS only for now: on Linux it needs
+# WebKitGTK to build and an X11 window to run in.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-kit = { workspace = true }
+gpui-webview = { workspace = true }
+wry = "0.57.3"
 
 [dev-dependencies]
 anyhow = "1.0"

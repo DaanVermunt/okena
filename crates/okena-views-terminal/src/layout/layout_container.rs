@@ -14,6 +14,7 @@ use okena_core::api::{ActionRequest, StartPage};
 use okena_files::theme::theme;
 use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::TerminalBackend;
+use okena_transport::LOCAL_DAEMON_CONNECTION_ID;
 use okena_ui::click_detector::ClickDetector;
 use okena_ui::theme::with_alpha;
 use okena_ui::tokens::ui_text_sm;
@@ -470,6 +471,31 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
         };
 
         let t = theme(cx);
+        let artifact = page.artifact.as_deref().map(|artifact| {
+            // Okena's dialogs and drop zones are drawn beneath a native view.
+            let covered = self.focus_manager.read(cx).is_modal()
+                || cx.has_active_drag()
+                || self.pane_move.read(cx).source().is_some();
+            let workspace = self.workspace.clone();
+            let local = workspace
+                .read(cx)
+                .project(&self.project_id)
+                .and_then(|project| project.connection_id.as_deref())
+                .is_none_or(|id| id == LOCAL_DAEMON_CONNECTION_ID);
+            let view = super::artifact_page::view_for(
+                self.window_id,
+                &self.project_id,
+                &page.id,
+                artifact,
+                local,
+                &workspace,
+                window,
+                cx,
+            );
+            view.update(cx, |view, cx| view.set_covered(covered, cx));
+            view
+        });
+        let is_artifact = artifact.is_some();
         let focus = self
             .start_page_focus
             .get_or_insert_with(|| cx.focus_handle())
@@ -545,7 +571,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                         ..Default::default()
                     };
                 match key.key.as_str() {
-                    "enter" if plain && keyboard_focus.is_focused(window) => {
+                    "enter" if plain && !is_artifact && keyboard_focus.is_focused(window) => {
                         if !event.is_held
                             && let Some(dispatcher) = &this.action_dispatcher
                         {
@@ -651,14 +677,18 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                     );
                 }
             }))
-            .child(super::start_page::render_start_page_content(
-                &self.project_id,
-                Some(&page.id),
-                Some(&buttons),
-                self.action_dispatcher.as_ref(),
-                tip,
-                cx,
-            ))
+            .child(match artifact {
+                Some(view) => view.into_any_element(),
+                None => super::start_page::render_start_page_content(
+                    &self.project_id,
+                    Some(&page.id),
+                    Some(&buttons),
+                    self.action_dispatcher.as_ref(),
+                    tip,
+                    cx,
+                )
+                .into_any_element(),
+            })
     }
 
     fn navigate_zoomed_page(&self, page_id: &str, forward: bool, cx: &mut Context<Self>) {
@@ -734,7 +764,13 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                     shell: None,
                     can_export_buffer: false,
                 }
-                .render("Start Page".to_owned(), false, cx),
+                .render(
+                    page.artifact
+                        .as_ref()
+                        .map_or_else(|| "Start Page".to_owned(), |a| a.title.clone()),
+                    false,
+                    cx,
+                ),
             );
         } else if !in_tab_group
             && !is_zoomed

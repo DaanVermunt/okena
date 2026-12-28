@@ -20,7 +20,7 @@ okena-knowledge = { path = "../okena-knowledge" }
 okena-openspec = { path = "../okena-openspec" }
 log = "0.4"
 # Pinned: fff publishes a version per commit and its API moves between them.
-fff-search = { version = "=0.10.6", optional = true }
+fff-search = { version = "=0.12.1", optional = true }
 neo_frizbee = { version = "0.11", optional = true }
 parking_lot = { version = "0.12", optional = true }
 

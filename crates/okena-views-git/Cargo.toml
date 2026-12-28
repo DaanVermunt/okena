@@ -15,7 +15,6 @@ okena-workspace = { path = "../okena-workspace" }
 
 gpui = { workspace = true }
 gpui-component = { workspace = true }
-lyon = "1.0"
 
 syntect = { version = "5", features = ["default-fancy"] }
 smol = "2.0"

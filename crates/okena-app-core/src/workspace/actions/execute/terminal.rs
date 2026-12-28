@@ -47,6 +47,7 @@ pub(super) fn interactive_leaf(
         LayoutNode::new_start_page(okena_core::api::StartPage {
             id: uuid::Uuid::new_v4().to_string(),
             cwd: cwd.unwrap_or(&project.path).to_owned(),
+            artifact: None,
         })
     } else {
         LayoutNode::new_terminal()
@@ -80,6 +81,9 @@ pub(super) fn launch_start_page(
             let Some(page) = layout.get_at_path(&path).and_then(|node| node.start_page()) else {
                 return ActionResult::Ok(None);
             };
+            if page.artifact.is_some() {
+                return ActionResult::Err("this tab shows an artifact, not a Start Page".into());
+            }
             let cwd = page.cwd.clone();
             (path, cwd)
         }

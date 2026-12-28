@@ -77,6 +77,7 @@ fn defer_empty_leaves(layout: &mut LayoutNode, cwd: &str) -> bool {
             *start_page = Some(okena_core::api::StartPage {
                 id: uuid::Uuid::new_v4().to_string(),
                 cwd: cwd.to_owned(),
+                artifact: None,
             });
             true
         }
@@ -1682,7 +1683,7 @@ impl Workspace {
         self.data
             .window(window_id)
             .and_then(|w| w.project_widths.get(project_id).copied())
-            .unwrap_or_else(|| 100.0 / visible_count as f32)
+            .unwrap_or(100.0 / visible_count as f32)
     }
 
     /// Return the persisted pixel scale for project-size weights.
