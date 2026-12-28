@@ -53,11 +53,7 @@ impl Sidebar {
         window: &Window,
         cx: &App,
     ) -> bool {
-        if !window
-            .context_stack()
-            .iter()
-            .any(|context| context.contains("TerminalPane"))
-        {
+        if !okena_ui::shortcuts::in_pane(window) {
             return false;
         }
         let fm = self.focus_manager.read(cx);

@@ -213,7 +213,7 @@ fn bind_managed_keys(cx: &mut App, bindings: impl IntoIterator<Item = KeyBinding
     );
 }
 
-fn apply_keybindings(cx: &mut App, config: &KeybindingConfig) {
+pub(crate) fn apply_keybindings(cx: &mut App, config: &KeybindingConfig) {
     // Clear existing bindings and re-register everything
     let preserved: Vec<_> = cx
         .key_bindings()
@@ -386,6 +386,8 @@ fn bindings_for_platform(
     cx: &App,
 ) -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
+    // As deep as the view's text box, whose own shortcuts would win otherwise.
+    let in_hosted_pane = format!("{} > Input", okena_ui::shortcuts::HOSTED_PANE_CONTEXT);
     for (action, entries) in &config.bindings {
         for entry in entries {
             if !entry.enabled || !entry.is_supported_on(platform) {
@@ -396,9 +398,33 @@ fn bindings_for_platform(
             {
                 bindings.push(binding);
             }
+            if works_in_hosted_pane(action, entry.context.as_deref())
+                && let Some(binding) =
+                    create_keybinding(action, &entry.keystroke, Some(&in_hosted_pane), cx)
+            {
+                bindings.push(binding);
+            }
         }
     }
     bindings
+}
+
+/// Whether a shortcut for panes also holds where a pane shows a view in place
+/// of its terminal, such as the chat on an agent: the ones that act on the
+/// layout, not those that act on the terminal's screen.
+fn works_in_hosted_pane(action: &str, context: Option<&str>) -> bool {
+    match action {
+        "SplitVertical" | "SplitHorizontal" | "AddTab" | "CloseTerminal" | "MinimizeTerminal"
+        | "DetachTerminal" | "ToggleUnread" | "ToggleFullscreen" | "FullscreenNextTerminal"
+        | "FullscreenPrevTerminal" | "FocusNextTerminal" | "FocusPrevTerminal" => {
+            context == Some("TerminalPane")
+        }
+        // Bound everywhere, but a text box takes some of their keys first.
+        "FocusLeft" | "FocusRight" | "FocusUp" | "FocusDown" => {
+            matches!(context, None | Some("TerminalPane"))
+        }
+        _ => false,
+    }
 }
 
 /// Create a KeyBinding from action name, keystroke, and context

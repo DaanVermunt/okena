@@ -40,6 +40,12 @@ impl SettingsPanel {
                 "agent-chat-by-default", "Open Claude Agents in Chat View", s.agent_chat_by_default, true,
                 |state, val, cx| state.set_agent_chat_by_default(val, cx), cx,
             ))
+            .child(Self::render_toggle_with_desc(
+                "agent-chat-vim", "Vim Mode",
+                "Vim keys in the agent chat's message box. It opens in insert mode; Escape leaves it.",
+                s.agent_chat_vim, true,
+                |state, val, cx| state.set_agent_chat_vim(val, cx), cx,
+            ))
             .child(self.render_toggle(
                 "detached-by-default", "Detached Overlays by Default", s.detached_overlays_by_default, true,
                 |state, val, cx| state.set_detached_overlays_by_default(val, cx), cx,

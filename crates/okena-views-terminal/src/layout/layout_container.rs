@@ -5,6 +5,7 @@ use crate::layout::navigation::{
     NavigationDirection, PaneNavigator, deregister_pane_bounds, register_pane_bounds,
 };
 use crate::layout::pane_drag::{DropZone, PaneDrag, PaneMoveState, is_move_target};
+use crate::layout::pane_view::PaneViews;
 use crate::layout::split_pane::{ActiveDrag, render_split_divider};
 use crate::layout::terminal_pane::TerminalPane;
 use gpui::prelude::*;
@@ -129,6 +130,7 @@ pub struct LayoutContainer<D: ActionDispatch> {
     pub(super) drop_animation: Option<(usize, f32)>,
     pub(super) active_drag: ActiveDrag,
     pub(super) pane_move: Entity<PaneMoveState>,
+    pub(super) pane_views: Entity<PaneViews>,
     pub(super) tab_click_detector: ClickDetector<usize>,
     pub(super) empty_area_click_detector: ClickDetector<()>,
     pub(super) tab_rename_state: Option<RenameState<String>>,
@@ -202,6 +204,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
         terminals: TerminalsRegistry,
         active_drag: ActiveDrag,
         pane_move: Entity<PaneMoveState>,
+        pane_views: Entity<PaneViews>,
         action_dispatcher: Option<D>,
         new_tip_card: fn(&mut App) -> AnyView,
         cx: &mut Context<Self>,
@@ -233,6 +236,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             drop_animation: None,
             active_drag,
             pane_move,
+            pane_views,
             tab_click_detector: ClickDetector::new(),
             empty_area_click_detector: ClickDetector::new(),
             tab_rename_state: None,
@@ -298,6 +302,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             let backend = self.backend.clone();
             let terminals = self.terminals.clone();
             let remote_ctx = self.action_dispatcher.clone();
+            let pane_views = self.pane_views.clone();
 
             self.terminal_pane = Some(cx.new(move |cx| {
                 TerminalPane::new(
@@ -316,6 +321,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                     remote_ctx,
                     cx,
                 )
+                .with_views(pane_views, cx)
             }));
         } else if let Some(pane) = &self.terminal_pane {
             pane.update(cx, |pane, cx| {
@@ -937,6 +943,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                             self.terminals.clone(),
                             self.active_drag.clone(),
                             self.pane_move.clone(),
+                            self.pane_views.clone(),
                             self.action_dispatcher.clone(),
                             self.new_tip_card,
                             cx,
@@ -1019,6 +1026,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                             self.terminals.clone(),
                             self.active_drag.clone(),
                             self.pane_move.clone(),
+                            self.pane_views.clone(),
                             self.action_dispatcher.clone(),
                             self.new_tip_card,
                             cx,

@@ -132,6 +132,7 @@ fn test_layout(
     cx.new(|cx| {
         let broker = cx.new(|_| RequestBroker::new());
         let pane_move = cx.new(|_| PaneMoveState::default());
+        let pane_views = cx.new(|_| crate::layout::pane_view::PaneViews::default());
         LayoutContainer::new(
             workspace,
             focus,
@@ -144,6 +145,7 @@ fn test_layout(
             Default::default(),
             Rc::new(RefCell::new(None)),
             pane_move,
+            pane_views,
             Some(actions),
             |cx| cx.new(|_| gpui::Empty).into(),
             cx,

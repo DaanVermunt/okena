@@ -7173,6 +7173,7 @@ dependencies = [
  "env_logger",
  "gpui-component",
  "gpui-fast",
+ "image",
  "jiff",
  "log",
  "notify-rust",
