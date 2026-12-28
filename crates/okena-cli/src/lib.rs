@@ -7,11 +7,15 @@ pub mod commands;
 pub mod machine;
 pub mod mcp;
 pub mod parser;
+pub mod processes;
 pub mod register;
 pub mod resolve;
 pub mod setup;
 pub mod setup_file;
+mod startup;
 pub mod status;
+
+pub use startup::StartupArgs;
 
 use clap::Parser as _;
 use okena_core::process::is_process_alive;
@@ -19,11 +23,11 @@ use okena_transport::client::{LocalEndpoint, RemoteConnectionConfig, TOKEN_REFRE
 use okena_workspace::persistence::config_dir;
 use parser::{
     AgentCmd, AiCmd, ClaudeCmd, ClaudeHookCmd, ClaudeRemoteCmd, Cli, Command, FolderCmd,
-    MachineCmd, PaletteCmd, ProjectCmd, ServiceCmd, SettingsCmd, SkillCmd, StatusCmd,
+    MachineCmd, PaletteCmd, ProcessesCmd, ProjectCmd, ServiceCmd, SettingsCmd, SkillCmd, StatusCmd,
     StatusColumnCmd, TermCmd, ThemeCmd, UpdateCmd, WindowCmd, WorktreeCmd,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Top-level subcommand Claude Code runs as hooks and as an MCP channel server.
 pub const CLAUDE_REMOTE_SUBCOMMAND: &str = "claude-remote";
@@ -39,42 +43,39 @@ pub struct CliConfig {
     pub registered_at: u64,
 }
 
-/// Try to handle a CLI subcommand. Returns `Some(exit_code)` if a subcommand
-/// was matched (caller should exit), or `None` to continue with GUI startup.
-///
-/// Gating: see [`cli_args`]. Unclaimed arguments (none, GUI flags such as
-/// `--profile`, `--headless`, macOS' `-psn_…`, or a path dropped onto the app)
-/// return `None` so GUI launch and profile handling in `main.rs` stay untouched.
-pub fn try_handle_cli() -> Option<i32> {
-    let args = cli_args(&std::env::args().collect::<Vec<_>>())?;
-    match Cli::try_parse_from(&args) {
-        Ok(cli) => Some(dispatch(cli)),
-        Err(e) => Some(print_parse_error(&e)),
+impl StartupArgs {
+    /// Dispatch the CLI tail after the caller initializes the selected profile.
+    /// `None` leaves GUI/daemon startup to the caller.
+    pub fn try_handle_cli(&self) -> Option<i32> {
+        let args = self.cli_args.as_ref()?;
+        match Cli::try_parse_from(args) {
+            Ok(cli) => Some(dispatch(cli)),
+            // Claude hooks and channel servers must never fail Claude.
+            Err(e) if self.is_claude_remote() => {
+                let _ = e.print();
+                Some(0)
+            }
+            Err(e) => Some(print_parse_error(&e)),
+        }
+    }
+
+    /// Reject invalid CLI invocations before any profile writes. Help and
+    /// version are clap early exits too. Claude's helpers use a read-only,
+    /// fail-open path in the caller, including with leading global options.
+    pub fn reject_unparsable_args(&self) -> Option<i32> {
+        let args = self.cli_args.as_ref()?;
+        if self.is_claude_remote() {
+            return None;
+        }
+        Cli::try_parse_from(args)
+            .err()
+            .map(|e| print_parse_error(&e))
     }
 }
 
-/// Exit code for arguments the CLI claims but clap rejects (an unknown or
-/// mistyped subcommand), after printing clap's message; `None` otherwise.
-/// `main` calls this before it touches the profile, so a command an older
-/// build does not know changes nothing on disk. `--help` and `--version` are
-/// clap "errors" too and come out here with exit 0.
-pub fn reject_unparsable_args() -> Option<i32> {
-    let args = cli_args(&std::env::args().collect::<Vec<_>>())?;
-    // `claude-remote` runs as Claude's hook and must exit 0 on any failure,
-    // never block Claude; main gives it its own read-only path.
-    if args.get(1).map(String::as_str) == Some(CLAUDE_REMOTE_SUBCOMMAND) {
-        return None;
-    }
-    Cli::try_parse_from(&args)
-        .err()
-        .map(|e| print_parse_error(&e))
-}
-
-/// Whether this process's arguments are a CLI invocation rather than a GUI
-/// launch (see [`cli_args`]). The headless `okena-cli` bin uses it to refuse a
-/// GUI launch before it touches the profile.
-pub fn is_cli_invocation() -> bool {
-    cli_args(&std::env::args().collect::<Vec<_>>()).is_some()
+/// The stable version line used by startup and updater binary validation.
+pub fn print_version() {
+    println!("okena {}", okena_core::build_info::BUILD_INFO.version);
 }
 
 fn print_parse_error(e: &clap::Error) -> i32 {
@@ -85,103 +86,6 @@ fn print_parse_error(e: &clap::Error) -> i32 {
         clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => 0,
         _ => 2,
     }
-}
-
-/// The GUI's own flags and whether each takes a value: everything `main.rs`,
-/// the daemon spawn and Okena's relaunches (restart, profile switch, revert)
-/// pass to the binary. Only the profile flags also come as `--flag=value`.
-const GUI_FLAGS: &[(&str, bool)] = &[
-    ("--profile", true),
-    ("--new-profile", true),
-    ("--list-profiles", false),
-    ("--headless", false),
-    (okena_remote_server::local::UI_OWNED_FLAG, false),
-    ("--listen", true),
-    ("--remote", false),
-    (okena_remote_server::local::AWAIT_PID_FLAG, true),
-    (
-        okena_remote_server::local::COMPLETE_CONFIG_RESTORE_FLAG,
-        false,
-    ),
-    (okena_remote_server::local::REVERT_TARGET_EXE_FLAG, true),
-];
-
-/// The arguments for clap when `args` (as `std::env::args`, the program
-/// first) are a CLI invocation, `None` when they launch the GUI.
-///
-/// Flags never decide on their own: a relaunch may pass an older binary a flag
-/// it does not know yet (an update revert), and that must still start the
-/// daemon or GUI. So a word right after an unknown flag counts as that flag's
-/// value, and only the first word after that decides. A path (a folder
-/// dropped onto the app, `okena .`, or a relative name that exists and is not
-/// a subcommand) launches the GUI as before; any other word is the CLI's, so
-/// an unknown or mistyped subcommand fails with clap's error and exit 2
-/// instead of starting a second instance.
-///
-/// Only what comes before that word is filtered: the GUI's flags (main reads
-/// the profile from them, so `okena --profile work ls` runs `ls` in profile
-/// `work`), empty arguments and `-psn_…`. From the subcommand on, clap gets
-/// every argument as it was, so the text `okena run`, `send` or `claude prompt`
-/// pass on is never changed.
-pub(crate) fn cli_args(args: &[String]) -> Option<Vec<String>> {
-    let mut clap_args = vec![args.first().cloned().unwrap_or_else(|| "okena".into())];
-    let mut after_unknown_flag = false;
-    let mut rest = args.iter().skip(1);
-    while let Some(arg) = rest.next() {
-        if arg.is_empty() || arg.starts_with("-psn_") {
-            after_unknown_flag = false;
-            continue;
-        }
-        if let Some(takes_value) = gui_flag(arg) {
-            if takes_value {
-                rest.next();
-            }
-            after_unknown_flag = false;
-            continue;
-        }
-        let help = matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version");
-        if !help && arg.starts_with('-') {
-            clap_args.push(arg.clone());
-            after_unknown_flag = !arg.contains('=');
-            continue;
-        }
-        if !help && after_unknown_flag {
-            clap_args.push(arg.clone());
-            after_unknown_flag = false;
-            continue;
-        }
-        if !help && looks_like_path(arg) {
-            return None;
-        }
-        clap_args.push(arg.clone());
-        clap_args.extend(rest.cloned());
-        return Some(clap_args);
-    }
-    None
-}
-
-/// `Some(takes_a_separate_value)` when `arg` is one of [`GUI_FLAGS`]. Only
-/// `--profile` also comes as `--profile=<id>`, the one form main reads.
-fn gui_flag(arg: &str) -> Option<bool> {
-    if let Some((name, _)) = arg.split_once('=') {
-        return (name == "--profile").then_some(false);
-    }
-    GUI_FLAGS
-        .iter()
-        .find(|(name, _)| *name == arg)
-        .map(|&(_, takes_value)| takes_value)
-}
-
-/// A path rather than a subcommand: subcommand names never contain a path
-/// separator, and `.`, `..` or a Windows drive (`C:`) are paths on their own.
-/// A bare name counts when it exists and is not a subcommand (`okena src`).
-fn looks_like_path(arg: &str) -> bool {
-    arg.contains('/')
-        || arg.contains('\\')
-        || arg == "."
-        || arg == ".."
-        || (arg.len() == 2 && arg.ends_with(':') && arg.as_bytes()[0].is_ascii_alphabetic())
-        || (!is_subcommand(arg) && std::path::Path::new(arg).exists())
 }
 
 fn is_subcommand(name: &str) -> bool {
@@ -288,6 +192,9 @@ fn dispatch(cli: Cli) -> i32 {
         Command::Ai { cmd } => match cmd {
             AiCmd::Accounts { json } => commands::cli_ai_accounts(json),
             cmd => ai_accounts::run(cmd),
+        },
+        Command::Processes { cmd } => match cmd {
+            ProcessesCmd::Orphans { kill, json } => processes::cli_processes_orphans(kill, json),
         },
         Command::Whoami { json } => commands::cli_whoami(json),
         Command::Ls { json } => commands::cli_ls(json),
@@ -581,12 +488,19 @@ fn cli_config_path() -> PathBuf {
 }
 
 fn load_cli_config() -> Option<CliConfig> {
-    let data = std::fs::read_to_string(cli_config_path()).ok()?;
+    load_cli_config_from(&cli_config_path())
+}
+
+fn load_cli_config_from(path: &Path) -> Option<CliConfig> {
+    let data = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&data).ok()
 }
 
 fn save_cli_config(config: &CliConfig) -> Result<(), String> {
-    let path = cli_config_path();
+    save_cli_config_to(&cli_config_path(), config)
+}
+
+fn save_cli_config_to(path: &Path, config: &CliConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
     }
@@ -598,7 +512,7 @@ fn save_cli_config(config: &CliConfig) -> Result<(), String> {
     // A leftover from a crashed run with the same pid may have any mode.
     let _ = std::fs::remove_file(&temp);
     write_private_file(&temp, json.as_bytes())
-        .and_then(|()| std::fs::rename(&temp, &path))
+        .and_then(|()| std::fs::rename(&temp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&temp);
             format!("Failed to write cli.json: {e}")
@@ -607,7 +521,7 @@ fn save_cli_config(config: &CliConfig) -> Result<(), String> {
 
 /// Create `path` (it must not exist) readable by the owner only, before any
 /// byte of the bearer token is written to it.
-fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -710,27 +624,127 @@ fn discover_server() -> Result<DiscoveredServer, String> {
 /// Each mint adds a token to the server's bounded store, so an unreachable
 /// daemon or a server error keeps the cached token.
 fn ensure_token() -> Result<String, String> {
-    let Some(config) = load_cli_config() else {
-        return register::register();
+    let path = cli_config_path();
+    let Some(config) = load_cli_config_from(&path) else {
+        return register::register_replacing(None);
     };
     let server = discover_server()?;
-    let now = unix_now();
-    match check_cli_token(&server, &config, now) {
+    match cached_token(&path, &server, config, unix_now()) {
+        Ok(token) => Ok(token),
+        Err(rejected) => register::register_replacing(rejected.as_deref()),
+    }
+}
+
+/// Run `register` unless `path` already holds a token other than `rejected`
+/// (the one the server refused, or `None` when there was none), which
+/// another command registered meanwhile.
+///
+/// Concurrent commands hit the same 401, and each registration adds a token
+/// to the server's bounded store. So `register` runs under the `cli.json`
+/// lock, and whoever waited uses the token the first one stored.
+fn register_once(
+    path: &Path,
+    rejected: Option<&str>,
+    register: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let _lock = lock_cli_config(path)
+        .inspect_err(|error| {
+            eprintln!("Warning: registering a CLI token without the cli.json lock: {error}");
+        })
+        .ok();
+    match load_cli_config_from(path) {
+        Some(config) if Some(config.token.as_str()) != rejected => Ok(config.token),
+        _ => register(),
+    }
+}
+
+/// The token to use from `config`, read from `path`, refreshing it when due.
+/// Fails with the token the server rejected, or `None` when `path` vanished;
+/// that may be a token another command stored, not the one in `config`.
+///
+/// Concurrent commands find a token due at the same moment, and each refresh
+/// adds one to the server's bounded store. So the refresh runs under an
+/// exclusive lock file, and whoever waited re-reads `path` and uses the token
+/// another command stored meanwhile.
+fn cached_token(
+    path: &Path,
+    server: &DiscoveredServer,
+    config: CliConfig,
+    now: u64,
+) -> Result<String, Option<String>> {
+    let (_lock, config) = if !server.uses_unix_socket() && refresh_due(&config, now) {
+        let lock = lock_cli_config(path)
+            .inspect_err(|error| {
+                eprintln!("Warning: refreshing the CLI token without the cli.json lock: {error}");
+            })
+            .ok();
+        (lock, load_cli_config_from(path).ok_or(None)?)
+    } else {
+        (None, config)
+    };
+    // A token another command refreshed meanwhile is validated in parallel.
+    let _lock = _lock.filter(|_| refresh_due(&config, now));
+    match check_cli_token(server, &config, now) {
         CliTokenStatus::Keep => Ok(config.token),
         CliTokenStatus::Refreshed(token) => {
             // The cached token stays valid until its own expiry, so a failed
             // save only means the next command refreshes again.
-            if let Err(error) = save_cli_config(&CliConfig {
-                token: token.clone(),
-                token_id: None,
-                registered_at: now,
-            }) {
+            if let Err(error) = save_cli_config_to(
+                path,
+                &CliConfig {
+                    token: token.clone(),
+                    token_id: None,
+                    registered_at: now,
+                },
+            ) {
                 eprintln!("Warning: could not save the refreshed CLI token: {error}");
             }
             Ok(token)
         }
-        CliTokenStatus::Rejected => register::register(),
+        CliTokenStatus::Rejected => Err(Some(config.token)),
     }
+}
+
+/// How long a command waits for another one's refresh or registration: their
+/// requests time out after 5 s. A holder stuck longer (a suspended command) is
+/// ignored.
+const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Take the exclusive lock that serializes refreshes and registrations of the
+/// token in `config_path`. A separate file, because `cli.json` is replaced by
+/// rename.
+fn lock_cli_config(config_path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(config_path.with_extension("json.lock"))?;
+    let deadline = std::time::Instant::now() + REFRESH_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "another command still holds it",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+fn refresh_due(config: &CliConfig, now: u64) -> bool {
+    now.saturating_sub(config.registered_at) >= TOKEN_REFRESH_AGE_SECS as u64
 }
 
 fn unix_now() -> u64 {
@@ -760,7 +774,7 @@ fn check_cli_token(server: &DiscoveredServer, config: &CliConfig, now: u64) -> C
     if server.uses_unix_socket() {
         return CliTokenStatus::Keep;
     }
-    let refresh_due = now.saturating_sub(config.registered_at) >= TOKEN_REFRESH_AGE_SECS as u64;
+    let refresh_due = refresh_due(config, now);
     let path = if refresh_due {
         "/v1/refresh"
     } else {
@@ -872,14 +886,14 @@ pub(crate) fn api_action(token: &str, body: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod gate_tests {
-    use super::{cli_args, is_subcommand};
+    use super::{StartupArgs, is_subcommand};
 
     fn claimed(args: &[&str]) -> Option<Vec<String>> {
         let args: Vec<String> = std::iter::once("okena")
             .chain(args.iter().copied())
             .map(String::from)
             .collect();
-        cli_args(&args)
+        StartupArgs::parse(&args).cli_args
     }
 
     #[test]
@@ -1139,6 +1153,214 @@ mod token_tests {
             check_cli_token(&server, &config(OLD), NOW),
             CliTokenStatus::Keep
         );
+    }
+
+    /// Answers `count` requests one by one: a refresh with `new-token` after
+    /// a delay that lets the other commands pile up, anything else with `[]`.
+    /// Returns the request heads; panics when they do not arrive in 10 s.
+    fn serve_refresh(count: usize) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let server = std::thread::spawn(move || {
+            (0..count)
+                .map(|served| {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "only {served} of {count} requests arrived"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            Err(error) => panic!("accept: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    let head = loop {
+                        let read = stream.read(&mut buffer).unwrap();
+                        assert_ne!(read, 0, "connection closed before the request head");
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break String::from_utf8(request[..end].to_vec())
+                                .unwrap()
+                                .to_ascii_lowercase();
+                        }
+                    };
+                    let body = if head.starts_with("post /v1/refresh ") {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        r#"{"token":"new-token","expires_in":1209600}"#
+                    } else {
+                        "[]"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                    head
+                })
+                .collect()
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn concurrent_commands_refresh_a_due_token_once() {
+        const COMMANDS: usize = 4;
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = RemoveOnDrop(std::env::temp_dir().join(format!(
+            "okena-cli-refresh-lock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let path = dir.0.join("cli.json");
+        save_cli_config_to(&path, &config(OLD)).unwrap();
+        let (port, requests) = serve_refresh(COMMANDS);
+
+        // Every command reads the due token before any of them refreshes it.
+        let read = std::sync::Arc::new(std::sync::Barrier::new(COMMANDS));
+        let commands: Vec<_> = (0..COMMANDS)
+            .map(|_| {
+                let path = path.clone();
+                let read = read.clone();
+                std::thread::spawn(move || {
+                    let config = load_cli_config_from(&path).unwrap();
+                    read.wait();
+                    cached_token(&path, &server(port), config, NOW)
+                })
+            })
+            .collect();
+        for command in commands {
+            assert_eq!(command.join().unwrap().as_deref(), Ok("new-token"));
+        }
+
+        let heads = requests.join().unwrap();
+        let refreshes = heads
+            .iter()
+            .filter(|head| head.starts_with("post /v1/refresh "))
+            .count();
+        assert_eq!(refreshes, 1, "{heads:#?}");
+        for head in heads
+            .iter()
+            .filter(|head| head.starts_with("get /v1/tokens "))
+        {
+            assert!(head.contains("authorization: bearer new-token"), "{head}");
+        }
+        let saved = load_cli_config_from(&path).unwrap();
+        assert_eq!(saved.token, "new-token");
+        assert_eq!(saved.registered_at, NOW);
+    }
+
+    #[test]
+    fn a_rejected_token_stored_meanwhile_is_the_one_replaced() {
+        let dir = std::env::temp_dir().join(format!(
+            "okena-cli-rejected-reread-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cli.json");
+        // This command read a due token; another one stored a fresh one since.
+        let stored = CliConfig {
+            token: "stored-token".to_string(),
+            token_id: None,
+            registered_at: NOW - RECENT,
+        };
+        save_cli_config_to(&path, &stored).unwrap();
+        let (port, request) = serve_once("401 Unauthorized", r#"{"error":"invalid"}"#);
+
+        let rejected = cached_token(&path, &server(port), config(OLD), NOW).unwrap_err();
+        assert_eq!(rejected.as_deref(), Some("stored-token"));
+        let head = request.join().unwrap();
+        assert!(
+            head.contains("authorization: bearer stored-token"),
+            "{head}"
+        );
+
+        let registered = register_once(&path, rejected.as_deref(), || Ok("new".to_string()));
+        assert_eq!(registered.as_deref(), Ok("new"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_commands_register_once_after_a_401() {
+        const COMMANDS: usize = 4;
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        // A rejected token in cli.json, and a first use without cli.json.
+        for rejected in [Some("cached-token"), None] {
+            let dir = RemoveOnDrop(std::env::temp_dir().join(format!(
+                "okena-cli-register-lock-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            let path = dir.0.join("cli.json");
+            if rejected.is_some() {
+                save_cli_config_to(&path, &config(RECENT)).unwrap();
+            }
+            let registrations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            // Every command has seen the rejection before any of them registers.
+            let rejected_all = std::sync::Arc::new(std::sync::Barrier::new(COMMANDS));
+            let commands: Vec<_> = (0..COMMANDS)
+                .map(|_| {
+                    let path = path.clone();
+                    let rejected_all = rejected_all.clone();
+                    let registrations = registrations.clone();
+                    std::thread::spawn(move || {
+                        rejected_all.wait();
+                        register_once(&path, rejected, || {
+                            let n = registrations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            // Lets the other commands pile up on the lock.
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            let token = format!("registered-{n}");
+                            save_cli_config_to(
+                                &path,
+                                &CliConfig {
+                                    token: token.clone(),
+                                    token_id: Some(format!("id-{n}")),
+                                    registered_at: NOW,
+                                },
+                            )?;
+                            Ok(token)
+                        })
+                    })
+                })
+                .collect();
+            for command in commands {
+                assert_eq!(
+                    command.join().unwrap().as_deref(),
+                    Ok("registered-0"),
+                    "rejected {rejected:?}"
+                );
+            }
+            assert_eq!(
+                registrations.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "rejected {rejected:?}"
+            );
+            assert_eq!(load_cli_config_from(&path).unwrap().token, "registered-0");
+        }
     }
 
     #[test]

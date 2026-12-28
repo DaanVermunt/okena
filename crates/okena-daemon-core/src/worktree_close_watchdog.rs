@@ -161,14 +161,15 @@ mod tests {
             main_window: Default::default(),
             extra_windows: Vec::new(),
         });
-        workspace.register_pending_worktree_close(okena_state::PendingWorktreeClose {
-            project_id: "worktree".into(),
-            hook_terminal_id: terminal_id.into(),
-            branch: "feature".into(),
-            main_repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
-            did_stash: false,
-            delete_branch: false,
-        });
+        workspace.register_pending_worktree_close(
+            okena_state::PendingWorktreeClose {
+                project_id: "worktree".into(),
+                hook_terminal_id: terminal_id.into(),
+                did_stash: false,
+                branch_to_delete: None,
+            },
+            None,
+        );
         workspace
     }
 
@@ -229,16 +230,15 @@ mod tests {
             "late/duplicate reconciliation must not rewrite status or toast"
         );
         assert!(monitor.drain_pending_toasts().is_empty());
-        workspace
-            .lock()
-            .register_pending_worktree_close(okena_state::PendingWorktreeClose {
+        workspace.lock().register_pending_worktree_close(
+            okena_state::PendingWorktreeClose {
                 project_id: "worktree".into(),
                 hook_terminal_id: "hook-retry".into(),
-                branch: "feature".into(),
-                main_repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
                 did_stash: false,
-                delete_branch: false,
-            });
+                branch_to_delete: None,
+            },
+            None,
+        );
         assert!(
             workspace.lock().is_project_closing("worktree"),
             "retry can claim close immediately"

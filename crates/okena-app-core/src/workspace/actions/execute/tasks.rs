@@ -1788,9 +1788,14 @@ fn undo_start(
                 .map(|p| p.path.clone())
                 .unwrap_or_default();
             // Forced: nothing in it is anyone's work yet.
-            if let Err(e) =
-                ws.remove_worktree_project(focus_manager, project_id, true, &settings.hooks, cx)
-            {
+            if let Err(e) = ws.remove_worktree_project(
+                focus_manager,
+                project_id,
+                true,
+                &settings.hooks,
+                &settings.process_sweep.protection(),
+                cx,
+            ) {
                 left.push(format!("worktree {path} ({e})"));
                 continue;
             }

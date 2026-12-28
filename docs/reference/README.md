@@ -34,6 +34,7 @@ behaviour.
 - [`knowledge.md`](knowledge.md) — knowledge stores: layout, frontmatter, registry, project config, sync, launch prompts and context.
 - [`specs.md`](specs.md) — spec origins: the OpenSpec layout, discovery, stores and the CLI's registry, new changes; spec work: starting a change from a task with its sources, the session↔change link, progress and needs-attention on the session panel.
 - [`project-map.md`](project-map.md) — project maps: docs layout, the `project-map.yaml` manifest, validation, the `project-map` skill.
+- [`process-sweep.md`](process-sweep.md) — stopping leftover processes: on worktree removal and the daemon's orphan sweep, `okena processes orphans`.
 - [`remote.md`](remote.md) — remote control server: pairing, HTTP/WS API, TLS.
 - [`claude-remote.md`](claude-remote.md) — chat view of `claude` panes for web and mobile: prompts, dialogs, transcript.
 - [`mobile.md`](mobile.md) — React Native mobile client architecture (uniffi over `okena-mobile-ffi`).

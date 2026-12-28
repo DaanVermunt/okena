@@ -893,6 +893,13 @@ impl DaemonCore {
                 settings.clone(),
                 self_bridge.clone(),
             );
+            // Stop orphaned processes whose deleted cwd lay under a project's
+            // or worktree's parent directory (`process_sweep.*` settings).
+            tokio::task::spawn_local(crate::process_sweep::run_process_sweep(
+                reactor.workspace.clone(),
+                settings.clone(),
+                reactor.hook_monitor.clone(),
+            ));
             // Track worktrees created outside Okena (a terminal, Claude Code).
             tokio::task::spawn_local(crate::worktree_discovery::run_worktree_discovery(
                 reactor.workspace.clone(),

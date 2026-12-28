@@ -62,7 +62,8 @@ use okena_app_core::workspace::actions::execute::{
     spawn_uninitialized_terminals,
 };
 use okena_core::api::{
-    ActionRequest, ApiGitStatus, ApiServiceInfo, ApiWindow, CommandResult, WorktreeLayout,
+    ActionRequest, ApiGitStatus, ApiServiceInfo, ApiWindow, BEFORE_REMOVE_HOOK_FAILED,
+    CommandResult, WorktreeLayout,
 };
 use okena_core::claude_remote::{ApiClaudeStartupDialog, ClaudeTerminalInfo};
 use okena_core::git_poll::{GitPollTrigger, git_poll_trigger_for_action};
@@ -75,16 +76,19 @@ use okena_services::manager::{
 };
 use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::{TerminalBackend, TerminalSessionTeardown};
+use okena_terminal::process_sweep::ProtectedNames;
 use okena_workspace::actions::project::ProjectDirectoryRenamePlan;
 use okena_workspace::actions::soft_close::{
     begin_soft_close_flow, close_now_flow, probe_busy, undo_soft_close_flow,
 };
-use okena_workspace::actions::worktree::{LinkedCheckout, WorktreeRemovalPlan, worktree_placement};
+use okena_workspace::actions::worktree::{
+    FinishedMergePhase, LinkedCheckout, WorktreeRemovalPlan, with_stash_hint, worktree_placement,
+};
 use okena_workspace::context::WorkspaceCx;
 use okena_workspace::focus::FocusManager;
 use okena_workspace::persistence::AppSettings;
 use okena_workspace::state::{
-    ProjectRuntimeQuiesce, TerminalBackendMigration, WindowId, Workspace,
+    MergedBranch, ProjectRuntimeQuiesce, TerminalBackendMigration, WindowId, Workspace,
 };
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -367,7 +371,8 @@ fn spawn_content_search(
 }
 
 /// Run an owned physical-project operation (checkout removal, directory rename)
-/// as its own LocalSet task and reply when it finishes.
+/// or another long command (a killing process sweep) as its own LocalSet task
+/// and reply when it finishes.
 ///
 /// There is one bridge consumer: awaiting a multi-second checkout removal in the
 /// loop body queues every unrelated key and resize behind it. The operation keeps
@@ -1696,6 +1701,7 @@ where
         plan,
         project_path,
         force,
+        false,
         global_hooks,
         workspace,
         workspace_tick,
@@ -1715,9 +1721,10 @@ where
     .await
 }
 
-/// Everything a worktree removal does once its plan exists: preflight, quiesce
-/// the project's runtimes, run the close hooks and the deletion off the reactor,
-/// then finalize state — restoring the quiesced runtimes on any failure.
+/// Everything a worktree removal does once its plan exists: preflight, the
+/// `before_worktree_remove` hook, quiesce the project's runtimes, run the close
+/// hooks and the deletion off the reactor, then finalize state — restoring the
+/// quiesced runtimes on any failure.
 ///
 /// Split out of [`remove_worktree_project_off_reactor_with`] so the force-remove
 /// path, whose plan comes from `begin_orphaned_worktree_removal` instead, gets
@@ -1727,6 +1734,7 @@ async fn run_worktree_removal_plan<Inspect, Remove>(
     plan: WorktreeRemovalPlan,
     project_path: String,
     force: bool,
+    ignore_failed_hook: bool,
     global_hooks: okena_workspace::persistence::HooksConfig,
     workspace: &Arc<Mutex<Workspace>>,
     workspace_tick: &watch::Sender<u64>,
@@ -1763,6 +1771,35 @@ where
             return CommandResult::Err(format!("worktree removal preflight failed: {error}"));
         }
     }
+    // `before_worktree_remove` runs here, as on the Close Worktree route:
+    // after the dirty refusal (a refused removal runs nothing) and before the
+    // Compose preflight, because stopping the checkout's containers is what
+    // the hook is typically for. Headless, so nothing new opens a terminal in
+    // a checkout about to be torn down. A failure leaves everything as it was.
+    // For an orphaned checkout the user can confirm once more to go on past it:
+    // force-remove is the only way out of a row Git no longer knows, and a hook
+    // that runs Git fails there by construction.
+    let hook_plan = plan.clone();
+    let hook_globals = global_hooks.clone();
+    let hook_monitor_blocking = hook_monitor.clone();
+    let hook_result = match runtime
+        .spawn_blocking(move || {
+            hook_plan.fire_before_remove_headless(&hook_globals, hook_monitor_blocking.as_ref())
+        })
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("{BEFORE_REMOVE_HOOK_FAILED}: {error}")),
+    };
+    if let Err(error) = hook_result {
+        if plan.is_orphaned() && ignore_failed_hook {
+            // The hook monitor already toasts the failure itself.
+            log::warn!("force-removing orphaned worktree {project_id} anyway: {error}");
+        } else {
+            release_owned_project_claim(workspace, &project_id);
+            return CommandResult::Err(format!("{error}; worktree not removed"));
+        }
+    }
     let safety_targets = {
         let manager = service_manager.lock();
         physical_project_safety_targets(
@@ -1779,6 +1816,17 @@ where
     )
     .await
     {
+        release_owned_project_claim(workspace, &project_id);
+        return CommandResult::Err(error);
+    }
+    // The hook can change what the first preflight saw (new files, a lock,
+    // another checkout at the path). Refuse while the runtimes still run.
+    let recheck_plan = plan.clone();
+    let recheck = runtime
+        .spawn_blocking(move || recheck_plan.preflight_remove(force))
+        .await
+        .unwrap_or_else(|error| Err(format!("worktree removal preflight failed: {error}")));
+    if let Err(error) = recheck {
         release_owned_project_claim(workspace, &project_id);
         return CommandResult::Err(error);
     }
@@ -2299,7 +2347,7 @@ pub(crate) fn spawn_background_worktree_removal(
     plan: WorktreeRemovalPlan,
     operation_epoch: u64,
     did_stash: bool,
-    delete_branch: bool,
+    branch_to_delete: Option<MergedBranch>,
     extra_teardown_terminal_ids: &[String],
     global_hooks: &okena_workspace::persistence::HooksConfig,
     workspace: &Arc<Mutex<Workspace>>,
@@ -2353,6 +2401,7 @@ pub(crate) fn spawn_background_worktree_removal(
     tokio::task::spawn_local(async move {
         let task_project_id = plan.project_id.clone();
         let global_hooks_blocking = global_hooks.clone();
+        let protected = settings.lock().process_sweep.protection();
         let monitor = hook_monitor.clone();
         let teardown_backend = backend.clone();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -2387,18 +2436,19 @@ pub(crate) fn spawn_background_worktree_removal(
                         .to_string(),
                 )
             } else {
-                plan.remove_fast().map_err(|error| error.to_string())
+                plan.remove_fast(&protected)
+                    .map_err(|error| error.to_string())
             };
-            let surviving_branch = if delete_branch && removal.is_ok() {
-                okena_workspace::actions::worktree::delete_closed_worktree_branch(
-                    &plan.main_repo_path,
-                    plan.branch(),
-                )
-                .err()
-                .map(|error| (plan.branch().to_string(), error))
-            } else {
-                None
-            };
+            let surviving_branch = branch_to_delete
+                .filter(|_| removal.is_ok())
+                .and_then(|branch| {
+                    okena_workspace::actions::worktree::delete_closed_worktree_branch(
+                        &plan.main_repo_path,
+                        &branch,
+                    )
+                    .err()
+                    .map(|error| (branch.name, error))
+                });
             (plan, removal, dirty_hook, surviving_branch)
         })
         .await;
@@ -2479,8 +2529,9 @@ pub(crate) fn spawn_background_worktree_removal(
                             }
                             if let Some(hm) = &hook_monitor {
                                 hm.push_toast(okena_state::Toast::error(format!(
-                                    "Worktree checkout could not be removed and remains open at {}: {e}",
-                                    plan.worktree_path.display()
+                                    "Worktree checkout could not be removed and remains open at {}: {}",
+                                    plan.worktree_path.display(),
+                                    with_stash_hint(e, did_stash)
                                 )));
                             }
                         }
@@ -2600,15 +2651,17 @@ fn abort_background_worktree_close(
 /// Re-enter the close pipeline after its merge phase already ran off-reactor.
 ///
 /// Calls the workspace API directly rather than dispatching an
-/// `ActionRequest::CloseWorktree`: the wire action cannot carry `did_stash`, and
+/// `ActionRequest::CloseWorktree`: the wire action cannot carry `merge_phase`, and
 /// this pass (with `merge` off) cannot recompute it, so routing through the
-/// action would register a pending close claiming nothing was stashed.
+/// action would register a pending close claiming nothing was stashed, for
+/// whatever checkout the merge phase's hooks left at the path.
 #[allow(clippy::too_many_arguments)]
 fn resume_worktree_close_after_merge(
     project_id: &str,
-    did_stash: bool,
+    merge_phase: FinishedMergePhase,
     delete_branch: bool,
     global_hooks: &okena_workspace::persistence::HooksConfig,
+    protected: &ProtectedNames,
     workspace: &Arc<Mutex<Workspace>>,
     workspace_tick: &watch::Sender<u64>,
     hook_runner: &Option<okena_hooks::HookRunner>,
@@ -2631,8 +2684,9 @@ fn resume_worktree_close_after_merge(
             false,
             false,
             delete_branch,
-            did_stash,
+            Some(merge_phase),
             global_hooks,
+            protected,
             &mut cx,
         );
         (result, ws.drain_pending_terminal_kills())
@@ -2677,9 +2731,10 @@ fn spawn_merge_worktree_close(
         if ws.is_project_closing(&project_id) {
             return CommandResult::Err("worktree is already closing".to_string());
         }
-        if let Err(error) = ws.ensure_worktree_removal_claim_allowed(&project_id) {
-            return CommandResult::Err(error);
-        }
+        let checkout = match ws.verify_worktree_removal_claim(&project_id) {
+            Ok(checkout) => checkout,
+            Err(error) => return CommandResult::Err(error),
+        };
         let Some(project) = ws
             .project(&project_id)
             .filter(|project| project.worktree_info.is_some())
@@ -2698,6 +2753,7 @@ fn spawn_merge_worktree_close(
         cx.notify();
         (
             ws.data_replacement_epoch(),
+            checkout,
             root_project_id,
             project_name,
             project_path,
@@ -2724,6 +2780,7 @@ fn spawn_merge_worktree_close(
         };
         let (
             operation_epoch,
+            checkout,
             root_project_id,
             project_name,
             project_path,
@@ -2745,7 +2802,7 @@ fn spawn_merge_worktree_close(
                 let is_dirty = okena_git::has_uncommitted_changes(Path::new(&project_path));
                 let merge_enabled =
                     (!is_dirty || stash) && !branch.is_empty() && !default_branch.is_empty();
-                let outcome = if merge_enabled {
+                if merge_enabled {
                     close_worktree_merge_git(
                         stash && is_dirty,
                         fetch,
@@ -2764,9 +2821,11 @@ fn spawn_merge_worktree_close(
                         blocking_monitor.as_ref(),
                     )
                 } else {
-                    CloseWorktreeGitOutcome::Ok { did_stash: false }
-                };
-                (outcome, merge_enabled)
+                    CloseWorktreeGitOutcome::Ok {
+                        did_stash: false,
+                        merged: None,
+                    }
+                }
             })
             .await;
 
@@ -2788,7 +2847,7 @@ fn spawn_merge_worktree_close(
                 );
                 return;
             }
-            Ok((CloseWorktreeGitOutcome::Err(error), _)) => {
+            Ok(CloseWorktreeGitOutcome::Err(error)) => {
                 abort_background_worktree_close(
                     &project_id,
                     operation_epoch,
@@ -2800,7 +2859,7 @@ fn spawn_merge_worktree_close(
                 );
                 return;
             }
-            Ok((CloseWorktreeGitOutcome::RebaseConflict { error, hook_plan }, _)) => {
+            Ok(CloseWorktreeGitOutcome::RebaseConflict { error, hook_plan }) => {
                 if let Some(hook_plan) = hook_plan {
                     let outcome = okena_hooks::execute_hook_action_plan(
                         hook_plan,
@@ -2838,31 +2897,28 @@ fn spawn_merge_worktree_close(
                 );
                 return;
             }
-            Ok((CloseWorktreeGitOutcome::Ok { did_stash }, merged)) => (did_stash, merged),
+            Ok(CloseWorktreeGitOutcome::Ok { did_stash, merged }) => (did_stash, merged),
         };
 
-        let plan = {
-            let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &hook_monitor);
-            let mut ws = workspace.lock();
-            let has_before_remove = ws.project(&project_id).is_some_and(|project| {
+        let has_before_remove = {
+            let ws = workspace.lock();
+            ws.project(&project_id).is_some_and(|project| {
                 project.hooks.worktree.before_remove.is_some()
                     || global_hooks.worktree.before_remove.is_some()
-            });
-            if has_before_remove {
-                None
-            } else {
-                Some(ws.begin_worktree_removal(&project_id, &global_hooks, &mut cx))
-            }
+            })
         };
 
-        if let Some(plan) = plan {
+        if !has_before_remove {
+            let plan = workspace
+                .lock()
+                .begin_worktree_removal_of(&project_id, checkout);
             match plan {
                 Ok(plan) => {
                     let _ = spawn_background_worktree_removal(
                         plan,
                         operation_epoch,
                         did_stash,
-                        delete_branch && merged,
+                        merged.filter(|_| delete_branch),
                         &[],
                         &global_hooks,
                         &workspace,
@@ -2880,7 +2936,7 @@ fn spawn_merge_worktree_close(
                 Err(error) => abort_background_worktree_close(
                     &project_id,
                     operation_epoch,
-                    error,
+                    with_stash_hint(error, did_stash),
                     &workspace,
                     &workspace_tick,
                     &hook_runner,
@@ -2898,9 +2954,14 @@ fn spawn_merge_worktree_close(
         }
         let result = resume_worktree_close_after_merge(
             &project_id,
-            did_stash,
-            delete_branch && merged,
+            FinishedMergePhase {
+                checkout,
+                merged,
+                did_stash,
+            },
+            delete_branch,
             &global_hooks,
+            &settings.lock().process_sweep.protection(),
             &workspace,
             &workspace_tick,
             &hook_runner,
@@ -2912,7 +2973,7 @@ fn spawn_merge_worktree_close(
             abort_background_worktree_close(
                 &project_id,
                 operation_epoch,
-                error,
+                with_stash_hint(error, did_stash),
                 &workspace,
                 &workspace_tick,
                 &hook_runner,
@@ -4490,6 +4551,25 @@ pub async fn daemon_command_loop(
                         CommandResult::Err("command palette unavailable in daemon mode".to_string())
                     }
 
+                    // ── Processes ────────────────────────────────────────────────
+                    // Detached: a killing pass waits up to 3 s + 1 s for its
+                    // targets to exit, and the loop must keep serving meanwhile.
+                    ActionRequest::SweepProcesses { dry_run } => {
+                        let protected = settings.lock().process_sweep.protection();
+                        let workspace = workspace.clone();
+                        let hook_monitor = hook_monitor.clone();
+                        spawn_owned_project_operation(reply, async move {
+                            crate::process_sweep::sweep_action(
+                                &workspace,
+                                hook_monitor.as_ref(),
+                                protected,
+                                dry_run,
+                            )
+                            .await
+                        });
+                        continue;
+                    }
+
                     // Session parsing, migration, and worktree validation touch
                     // disk and Git. Keep both the workspace lock and LocalSet
                     // reactor free until the prepared data is ready to swap.
@@ -5541,7 +5621,7 @@ pub async fn daemon_command_loop(
                                         plan,
                                         operation_epoch,
                                         false,
-                                        false,
+                                        None,
                                         &[],
                                         &global_hooks,
                                         &workspace,
@@ -5569,6 +5649,7 @@ pub async fn daemon_command_loop(
                             });
                         let global_hooks = settings.lock().hooks.clone();
                         let app_settings = settings.lock().clone();
+                        let protected = app_settings.process_sweep.protection();
                         // Claim + plan under one lock HERE, on the loop: the
                         // operation detaches next, and a close arriving during
                         // its preflight must lose to the caller who asked first.
@@ -5600,6 +5681,7 @@ pub async fn daemon_command_loop(
                                         plan,
                                         project_path,
                                         force,
+                                        false,
                                         global_hooks,
                                         &workspace,
                                         &workspace_tick,
@@ -5614,7 +5696,7 @@ pub async fn daemon_command_loop(
                                         &deadlines,
                                         &runtime,
                                         move |roots| inspect_compose_containers(&roots),
-                                        |plan, force| plan.remove(force),
+                                        move |plan, force| plan.remove(force, &protected),
                                     )
                                     .await;
                                     send_git_poll_trigger_after_success(
@@ -5633,9 +5715,13 @@ pub async fn daemon_command_loop(
                     // Same teardown/recovery pipeline as the standard removal;
                     // only the plan differs, because no Git operation can reach
                     // an orphaned checkout.
-                    ActionRequest::ForceRemoveWorktreeProject { project_id } => {
+                    ActionRequest::ForceRemoveWorktreeProject {
+                        project_id,
+                        ignore_failed_hook,
+                    } => {
                         let global_hooks = settings.lock().hooks.clone();
                         let app_settings = settings.lock().clone();
+                        let protected = app_settings.process_sweep.protection();
                         let workspace = workspace.clone();
                         let workspace_tick = workspace_tick.clone();
                         let hook_runner = hook_runner.clone();
@@ -5677,6 +5763,7 @@ pub async fn daemon_command_loop(
                                         plan,
                                         project_path,
                                         true,
+                                        ignore_failed_hook,
                                         global_hooks,
                                         &workspace,
                                         &workspace_tick,
@@ -5691,7 +5778,7 @@ pub async fn daemon_command_loop(
                                         &deadlines,
                                         &runtime,
                                         move |roots| inspect_compose_containers(&roots),
-                                        |plan, force| plan.remove(force),
+                                        move |plan, force| plan.remove(force, &protected),
                                     )
                                     .await
                                 });
@@ -10227,6 +10314,7 @@ mod tests {
                     (
                         RemoteCommand::Action(ActionRequest::ForceRemoveWorktreeProject {
                             project_id: "missing".to_string(),
+                            ignore_failed_hook: false,
                         }),
                         "force remove worktree project",
                     ),
@@ -12293,6 +12381,529 @@ mod tests {
         std::fs::remove_dir_all(fixture).expect("remove fixture");
     }
 
+    fn run_fixture_git(cwd: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("utf-8 git output")
+    }
+
+    fn before_remove_hooks(command: String) -> okena_workspace::persistence::HooksConfig {
+        let mut hooks = okena_workspace::persistence::HooksConfig::default();
+        hooks.worktree.before_remove = Some(command);
+        hooks
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_removal_runs_before_remove_hook_before_compose_preflight() {
+        let (fixture, workspace) = direct_removal_fixture("before-remove-runs");
+        let worktree = fixture.join("worktree");
+        let marker = fixture.join("hook-ran");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+            events: events.clone(),
+            next_id: std::sync::atomic::AtomicUsize::new(1),
+            fail_after: None,
+        });
+        let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let service_manager = Arc::new(Mutex::new(ServiceManager::new(
+            backend.clone(),
+            terminals.clone(),
+        )));
+        let (workspace_tick, _) = watch::channel(0u64);
+        let (service_tick, _) = watch::channel(0u64);
+        let deadlines: SoftCloseDeadlines = Default::default();
+        let mut focus_manager = FocusManager::new();
+        // Hooks run in the checkout, a sibling of the marker.
+        let hook = if cfg!(windows) {
+            r"(echo %OKENA_BRANCH%& cd)> ..\hook-ran"
+        } else {
+            r#"{ echo "$OKENA_BRANCH"; pwd -P; } > ../hook-ran"#
+        };
+        let marker_at_preflight = marker.clone();
+
+        let result = remove_worktree_project_off_reactor_with(
+            "wt1".to_string(),
+            true,
+            before_remove_hooks(hook.to_string()),
+            &workspace,
+            &workspace_tick,
+            &None,
+            &None,
+            &mut focus_manager,
+            &backend,
+            &terminals,
+            &default_settings(),
+            &service_manager,
+            &service_tick,
+            &deadlines,
+            &tokio::runtime::Handle::current(),
+            move |_| {
+                assert!(
+                    marker_at_preflight.exists(),
+                    "before_worktree_remove must run before the Compose preflight"
+                );
+                Err("stop after the preflight".to_string())
+            },
+            |_plan, _force| panic!("physical removal must not run"),
+        )
+        .await;
+
+        assert!(
+            matches!(result, CommandResult::Err(ref error) if error.contains("stop after the preflight")),
+            "{result:?}"
+        );
+        let recorded = std::fs::read_to_string(&marker).expect("hook wrote its marker");
+        let (branch, cwd) = recorded.split_once('\n').expect("branch and cwd");
+        assert_eq!(branch.trim_end(), "feature");
+        assert_eq!(
+            std::fs::canonicalize(cwd.trim_end()).expect("canonical hook cwd"),
+            std::fs::canonicalize(&worktree).expect("canonical worktree")
+        );
+        assert!(
+            events.lock().is_empty(),
+            "no terminal teardown before the hook"
+        );
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
+    }
+
+    /// Git cannot use an orphaned checkout, so a hook that runs Git always
+    /// fails there. It may as well have been saving work: only a second
+    /// confirmation goes on past it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphaned_force_remove_goes_past_a_failed_hook_only_when_confirmed() {
+        let (fixture, workspace) = direct_removal_fixture("before-remove-orphan");
+        let worktree = fixture.join("worktree");
+        // Git forgets the checkout; its directory and `.git` pointer remain.
+        std::fs::remove_dir_all(fixture.join("main/.git/worktrees/worktree"))
+            .expect("drop the worktree's Git metadata");
+        let mut h = harness();
+        h.workspace = workspace.clone();
+        let hook = if cfg!(windows) {
+            "git rev-parse --git-dir >NUL 2>&1 || (echo work-not-saved 1>&2& exit 7)"
+        } else {
+            "git rev-parse --git-dir >/dev/null 2>&1 || { echo work-not-saved >&2; exit 7; }"
+        };
+        h.settings.lock().hooks = before_remove_hooks(hook.to_string());
+
+        let (bridge_tx, bridge_rx) = bridge_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let handle = h.spawn_loop(bridge_rx);
+                let force_remove = |ignore_failed_hook| {
+                    request(
+                        &bridge_tx,
+                        RemoteCommand::Action(ActionRequest::ForceRemoveWorktreeProject {
+                            project_id: "wt1".into(),
+                            ignore_failed_hook,
+                        }),
+                        "ForceRemoveWorktreeProject",
+                    )
+                };
+
+                let refused = force_remove(false).await;
+                assert!(
+                    matches!(refused, CommandResult::Err(ref error)
+                        if error.contains(BEFORE_REMOVE_HOOK_FAILED)
+                            && error.contains("exit 7")
+                            && error.contains("work-not-saved")
+                            && error.contains("worktree not removed")),
+                    "{refused:?}"
+                );
+                assert!(worktree.join("base.txt").is_file(), "the folder stays");
+                {
+                    let ws = workspace.lock();
+                    assert!(ws.project("wt1").is_some(), "the row stays");
+                    assert!(!ws.is_project_closing("wt1"), "claim released");
+                }
+
+                let confirmed = force_remove(true).await;
+                assert!(matches!(confirmed, CommandResult::Ok(_)), "{confirmed:?}");
+                assert!(!worktree.exists(), "the folder is deleted");
+                assert!(workspace.lock().project("wt1").is_none());
+
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failing_before_remove_hook_aborts_direct_removal_and_keeps_everything() {
+        let (fixture, workspace) = direct_removal_fixture("before-remove-fails");
+        let worktree = fixture.join("worktree");
+        let before = serde_json::to_value(workspace.lock().data()).expect("snapshot workspace");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+            events: events.clone(),
+            next_id: std::sync::atomic::AtomicUsize::new(1),
+            fail_after: None,
+        });
+        let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let service_manager = Arc::new(Mutex::new(ServiceManager::new(
+            backend.clone(),
+            terminals.clone(),
+        )));
+        let (workspace_tick, _) = watch::channel(0u64);
+        let (service_tick, _) = watch::channel(0u64);
+        let deadlines: SoftCloseDeadlines = Default::default();
+        let mut focus_manager = FocusManager::new();
+        let hook = if cfg!(windows) {
+            "echo containers-still-up 1>&2& exit 3"
+        } else {
+            "echo containers-still-up >&2; exit 3"
+        };
+
+        let result = remove_worktree_project_off_reactor_with(
+            "wt1".to_string(),
+            true,
+            before_remove_hooks(hook.to_string()),
+            &workspace,
+            &workspace_tick,
+            &None,
+            &None,
+            &mut focus_manager,
+            &backend,
+            &terminals,
+            &default_settings(),
+            &service_manager,
+            &service_tick,
+            &deadlines,
+            &tokio::runtime::Handle::current(),
+            |_| panic!("a failed hook must stop before the Compose preflight"),
+            |_plan, _force| panic!("physical removal must not run"),
+        )
+        .await;
+
+        assert!(
+            matches!(result, CommandResult::Err(ref error)
+                if error.contains("before_worktree_remove hook failed")
+                    && error.contains("exit 3")
+                    && error.contains("containers-still-up")
+                    && error.contains("worktree not removed")),
+            "{result:?}"
+        );
+        assert!(worktree.is_dir(), "the checkout survives");
+        assert!(
+            !workspace.lock().is_project_closing("wt1"),
+            "claim released"
+        );
+        assert_eq!(
+            serde_json::to_value(workspace.lock().data()).expect("snapshot workspace"),
+            before
+        );
+        assert!(events.lock().is_empty(), "no terminal teardown");
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
+    }
+
+    /// What the hook changed is seen before the terminals and services stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checkout_changed_by_the_before_remove_hook_is_refused_before_teardown() {
+        let lock = "git worktree lock .";
+        #[cfg(windows)]
+        let write = "echo x> new.txt";
+        #[cfg(not(windows))]
+        let write = "echo x > new.txt";
+
+        for (label, hook, force) in [("hook-writes", write, false), ("hook-locks", lock, true)] {
+            let (fixture, workspace) = direct_removal_fixture(label);
+            let worktree = fixture.join("worktree");
+            let before = serde_json::to_value(workspace.lock().data()).expect("snapshot workspace");
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+                events: events.clone(),
+                next_id: std::sync::atomic::AtomicUsize::new(1),
+                fail_after: None,
+            });
+            let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+            let service_manager = Arc::new(Mutex::new(ServiceManager::new(
+                backend.clone(),
+                terminals.clone(),
+            )));
+            let (workspace_tick, _) = watch::channel(0u64);
+            let (service_tick, _) = watch::channel(0u64);
+            let deadlines: SoftCloseDeadlines = Default::default();
+            let mut focus_manager = FocusManager::new();
+
+            let result = remove_worktree_project_off_reactor_with(
+                "wt1".to_string(),
+                force,
+                before_remove_hooks(hook.to_string()),
+                &workspace,
+                &workspace_tick,
+                &None,
+                &None,
+                &mut focus_manager,
+                &backend,
+                &terminals,
+                &default_settings(),
+                &service_manager,
+                &service_tick,
+                &deadlines,
+                &tokio::runtime::Handle::current(),
+                |_| Ok(()),
+                |_plan, _force| Err("reached the physical removal".to_string()),
+            )
+            .await;
+
+            assert!(
+                matches!(result, CommandResult::Err(ref error)
+                    if !error.contains("reached the physical removal")),
+                "{label}: {result:?}"
+            );
+            assert!(events.lock().is_empty(), "{label}: no terminal teardown");
+            assert!(worktree.is_dir(), "{label}: the checkout survives");
+            assert!(
+                !workspace.lock().is_project_closing("wt1"),
+                "{label}: claim released"
+            );
+            assert_eq!(
+                serde_json::to_value(workspace.lock().data()).expect("snapshot workspace"),
+                before
+            );
+            std::fs::remove_dir_all(fixture).expect("remove fixture");
+        }
+    }
+
+    /// The close plans its removal only after the hook exits, but for the
+    /// checkout it was asked to close.
+    #[test]
+    fn close_refuses_a_checkout_created_again_while_its_hook_ran() {
+        for replaced in [false, true] {
+            let (fixture, workspace) = direct_removal_fixture("close-replaced");
+            let worktree = fixture.join("worktree");
+            let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+                events: Default::default(),
+                next_id: std::sync::atomic::AtomicUsize::new(1),
+                fail_after: None,
+            });
+            let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+            let hook_runner = Some(okena_hooks::HookRunner::new(backend, terminals));
+            let (workspace_tick, _) = watch::channel(0u64);
+            let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &None);
+            let hooks = before_remove_hooks("exit 0".to_string());
+            let mut ws = workspace.lock();
+            ws.close_worktree_after_merge(
+                &mut FocusManager::new(),
+                "wt1",
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                &hooks,
+                &Default::default(),
+                &mut cx,
+            )
+            .expect("the close starts and waits for its hook");
+            let pending = ws.pending_worktree_close_terminal_ids();
+            assert_eq!(pending.len(), 1, "one close waits for its hook");
+
+            if replaced {
+                let path = worktree.to_str().expect("utf-8 worktree path");
+                for args in [
+                    &["branch", "second"][..],
+                    &["worktree", "remove", path],
+                    &["worktree", "add", "-q", path, "second"],
+                ] {
+                    let output = std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(fixture.join("main"))
+                        .output()
+                        .expect("run git");
+                    assert!(output.status.success(), "git {args:?}: {output:?}");
+                }
+            }
+            ws.take_pending_worktree_close(&pending[0])
+                .expect("the hook exit claims the close");
+
+            let plan = ws.begin_worktree_removal("wt1", &hooks, &mut cx);
+            assert_eq!(plan.is_err(), replaced, "{:?}", plan.err());
+            assert!(worktree.is_dir());
+            drop(ws);
+            std::fs::remove_dir_all(fixture).expect("remove fixture");
+        }
+    }
+
+    /// Without a merge nothing vouches for the branch's work, and `git branch -d`
+    /// accepts a branch that is only pushed, right before its remote is deleted.
+    #[test]
+    fn close_without_a_merge_never_deletes_the_branch() {
+        let (fixture, workspace) = direct_removal_fixture("close-no-merge");
+        let backend: Arc<dyn TerminalBackend> = Arc::new(RenameRecordingBackend {
+            events: Default::default(),
+            next_id: std::sync::atomic::AtomicUsize::new(1),
+            fail_after: None,
+        });
+        let terminals: TerminalsRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let hook_runner = Some(okena_hooks::HookRunner::new(backend, terminals));
+        let (workspace_tick, _) = watch::channel(0u64);
+        let mut cx = DaemonWorkspaceCx::new(&workspace_tick, &hook_runner, &None);
+        let mut ws = workspace.lock();
+        ws.close_worktree(
+            &mut FocusManager::new(),
+            "wt1",
+            false,
+            false,
+            false,
+            false,
+            true,
+            &before_remove_hooks("exit 0".to_string()),
+            &Default::default(),
+            &mut cx,
+        )
+        .expect("the close starts and waits for its hook");
+        let ids = ws.pending_worktree_close_terminal_ids();
+        let pending = ws
+            .take_pending_worktree_close(&ids[0])
+            .expect("the hook exit claims the close");
+        assert_eq!(pending.branch_to_delete, None);
+        drop(ws);
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
+    }
+
+    /// Close Worktree with merge through the command loop. `post_merge` runs
+    /// after the merge, in the checkout. Returns the toasts.
+    async fn merge_close_with_post_merge_hook(
+        workspace: &Arc<Mutex<Workspace>>,
+        post_merge: String,
+        before_remove: Option<String>,
+    ) -> Vec<String> {
+        let monitor = okena_hooks::HookMonitor::new();
+        let mut h = harness();
+        h.workspace = workspace.clone();
+        h.hook_monitor = Some(monitor.clone());
+        {
+            let mut settings = h.settings.lock();
+            settings.hooks.worktree.post_merge = Some(post_merge);
+            settings.hooks.worktree.before_remove = before_remove;
+        }
+        let (bridge_tx, bridge_rx) = bridge_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let handle = h.spawn_loop(bridge_rx);
+                let close = request(
+                    &bridge_tx,
+                    RemoteCommand::Action(ActionRequest::CloseWorktree {
+                        project_id: "wt1".into(),
+                        merge: true,
+                        stash: true,
+                        fetch: false,
+                        push: false,
+                        delete_branch: true,
+                    }),
+                    "CloseWorktree",
+                )
+                .await;
+                assert!(matches!(close, CommandResult::Ok(_)), "{close:?}");
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while workspace.lock().is_project_closing("wt1") {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .expect("the close ends");
+                drop(bridge_tx);
+                handle.await.expect("loop task joins");
+            })
+            .await;
+        let toasts = monitor.drain_pending_toasts();
+        toasts.into_iter().map(|toast| toast.message).collect()
+    }
+
+    /// Hooks of the merge phase run for minutes; a checkout created again at the
+    /// path meanwhile holds somebody else's work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_close_refuses_a_checkout_created_again_during_the_merge_phase() {
+        for before_remove in [None, Some("exit 0".to_string())] {
+            let (fixture, workspace) = direct_removal_fixture("merge-close-replaced");
+            run_fixture_git(&fixture.join("main"), &["branch", "second"]);
+            std::fs::write(fixture.join("worktree/base.txt"), "edited\n").expect("edit a file");
+            let toasts = merge_close_with_post_merge_hook(
+                &workspace,
+                "cd ../main && git worktree remove --force ../worktree \
+                 && git worktree add -q ../worktree second \
+                 && echo unsaved> ../worktree/unsaved.txt"
+                    .to_string(),
+                before_remove.clone(),
+            )
+            .await;
+
+            assert!(
+                fixture.join("worktree/unsaved.txt").is_file(),
+                "the new checkout survives (before_remove: {before_remove:?})"
+            );
+            assert!(workspace.lock().project("wt1").is_some(), "the row stays");
+            assert!(
+                toasts
+                    .iter()
+                    .any(|toast| toast.contains("was not closed") && toast.contains("git stash")),
+                "the user learns where the stashed edit is: {toasts:?}"
+            );
+            run_fixture_git(
+                &fixture.join("main"),
+                &["rev-parse", "--verify", "-q", "second"],
+            );
+            std::fs::remove_dir_all(fixture).expect("remove fixture");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_close_deletes_the_merged_branch_not_the_one_a_hook_switched_to() {
+        let (fixture, workspace) = direct_removal_fixture("merge-close-switched");
+        merge_close_with_post_merge_hook(&workspace, "git switch -q -c other".to_string(), None)
+            .await;
+
+        assert!(!fixture.join("worktree").exists(), "the checkout is closed");
+        let branches = run_fixture_git(
+            &fixture.join("main"),
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        );
+        assert_eq!(
+            branches.lines().collect::<Vec<_>>(),
+            ["main", "other"],
+            "only the merged branch is deleted"
+        );
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
+    }
+
+    /// `git branch -d` accepts the late commit because the upstream has it, and
+    /// then the remote branch, its last copy, would go too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_close_keeps_a_branch_that_got_commits_after_its_merge() {
+        let (fixture, workspace) = direct_removal_fixture("merge-close-late-commit");
+        run_fixture_git(&fixture, &["init", "-q", "--bare", "origin"]);
+        run_fixture_git(
+            &fixture.join("main"),
+            &["remote", "add", "origin", "../origin"],
+        );
+        let toasts = merge_close_with_post_merge_hook(
+            &workspace,
+            "git commit -q --allow-empty -m late && git push -q -u origin feature".to_string(),
+            None,
+        )
+        .await;
+
+        assert!(!fixture.join("worktree").exists(), "the checkout is closed");
+        for repo in ["main", "origin"] {
+            let subject = run_fixture_git(
+                &fixture.join(repo),
+                &["log", "-1", "--format=%s", "feature"],
+            );
+            assert_eq!(subject.trim_end(), "late", "{repo} keeps the late commit");
+        }
+        assert!(
+            toasts.iter().any(|toast| toast.contains("was not deleted")),
+            "{toasts:?}"
+        );
+        std::fs::remove_dir_all(fixture).expect("remove fixture");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_partial_runtime_recovery_cleans_created_ptys_and_lifecycle() {
         let (fixture, workspace) = direct_removal_fixture("partial-recovery");
@@ -12881,9 +13492,10 @@ mod tests {
     /// `before_remove` hook is a second pass with `merge` off. That pass cannot
     /// recompute the stash, so the resume must carry it into the pending record
     /// — otherwise the hook exit removes the checkout with the post-stash guard
-    /// disarmed.
+    /// disarmed. The merged branch is carried the same way: a hook may have
+    /// switched the checkout to another one since.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn resume_after_merge_carries_the_real_stash_into_the_pending_close() {
+    async fn resume_after_merge_carries_the_merge_phase_into_the_pending_close() {
         use okena_terminal::backend::LocalBackend;
         use okena_terminal::pty_manager::PtyManager;
         use std::process::Command;
@@ -12894,7 +13506,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let repo = fixture.join("main");
-        let checkout = fixture.join("worktree");
+        let checkout_path = fixture.join("worktree");
         let git = |cwd: &std::path::Path, args: &[&str]| {
             let output = Command::new("git")
                 .args(args)
@@ -12924,19 +13536,19 @@ mod tests {
                 "-q",
                 "-b",
                 "feature",
-                checkout.to_str().expect("utf-8 worktree path"),
+                checkout_path.to_str().expect("utf-8 worktree path"),
             ],
         );
 
         let mut data = workspace_with_worktree_child();
         data.projects[0].path = repo.to_string_lossy().into_owned();
-        data.projects[1].path = checkout.to_string_lossy().into_owned();
+        data.projects[1].path = checkout_path.to_string_lossy().into_owned();
         data.projects[1].hooks.worktree.before_remove = Some("true".to_string());
         let metadata = data.projects[1]
             .worktree_info
             .as_mut()
             .expect("worktree metadata");
-        metadata.worktree_path = checkout.to_string_lossy().into_owned();
+        metadata.worktree_path = checkout_path.to_string_lossy().into_owned();
         metadata.main_repo_path = repo.to_string_lossy().into_owned();
         metadata.branch_name = "feature".to_string();
 
@@ -12952,10 +13564,26 @@ mod tests {
         let hook_monitor = Some(okena_hooks::HookMonitor::new());
         let (workspace_tick, _receiver) = watch::channel(0u64);
 
+        let checkout = workspace
+            .lock()
+            .verify_worktree_removal_claim("wt1")
+            .expect("verified checkout");
+        // A `post_merge` hook switched the checkout to another branch.
+        git(&checkout_path, &["switch", "-q", "-c", "other"]);
+        let merged = MergedBranch {
+            name: "feature".to_string(),
+            tip_before_rebase: okena_git::local_branch_tip(&checkout_path, "feature")
+                .expect("feature tip"),
+        };
         let result = resume_worktree_close_after_merge(
             "wt1",
+            FinishedMergePhase {
+                checkout,
+                merged: Some(merged.clone()),
+                did_stash: true,
+            },
             true,
-            false,
+            &Default::default(),
             &Default::default(),
             &workspace,
             &workspace_tick,
@@ -12979,6 +13607,11 @@ mod tests {
         assert!(
             pending.did_stash,
             "the merge phase stashed; the pending close must say so"
+        );
+        assert_eq!(
+            pending.branch_to_delete,
+            Some(merged),
+            "only the merged branch may be deleted"
         );
 
         for terminal_id in terminals.lock().keys() {
@@ -13083,7 +13716,7 @@ mod tests {
                     plan,
                     operation_epoch,
                     false,
-                    false,
+                    None,
                     &[],
                     &Default::default(),
                     &workspace,
@@ -13257,7 +13890,7 @@ mod tests {
                     plan,
                     operation_epoch,
                     false,
-                    false,
+                    None,
                     &[],
                     &global_hooks,
                     &workspace,
