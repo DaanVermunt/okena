@@ -230,6 +230,120 @@ fn a_chat_shares_a_split_with_a_terminal(cx: &mut TestAppContext) {
     assert_eq!(typed.0.lock().last().unwrap(), &("claude".to_string(), "y".to_string()));
 }
 
+/// A tab added from the chat, and back to the chat by a click on its tab.
+#[gpui::test]
+fn a_new_tab_takes_the_keyboard_and_the_chat_gets_it_back(cx: &mut TestAppContext) {
+    let key = |mac: &'static str, other: &'static str| if cfg!(target_os = "macos") { mac } else { other };
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::keybindings::apply_keybindings(cx, &KeybindingConfig::defaults());
+        let theme = cx.new(|_| AppTheme::new(ThemeMode::Dark, true));
+        cx.set_global(GlobalTheme(theme));
+        cx.set_global(okena_ui::theme::GlobalThemeProvider(|_| okena_ui::theme::DARK_THEME));
+        cx.set_global(okena_extensions::ExtensionSettingsStore::new(|_, _| None, |_, _, _| {}));
+        let settings = cx.new(|_| SettingsState::new(Default::default()));
+        cx.set_global(GlobalSettings(settings));
+        cx.set_global(okena_ui::tokens::GlobalUiFontSize(|_| 13.0));
+    });
+    let terminal = |id: &str| serde_json::json!({ "type": "terminal", "terminal_id": id });
+    let project = serde_json::json!({
+        "id": "p", "name": "p", "path": ".",
+        "layout": terminal("claude"),
+    });
+    let mut data = WorkspaceData::empty();
+    data.projects.push(serde_json::from_value(project).unwrap());
+    let window_id = WindowId::Extra("0d2dd6c1-7f39-4bb1-9f0c-1f3ac0c4a004".parse().unwrap());
+    let workspace = cx.new(|_| Workspace::new(data));
+    let focus = cx.new(|_| FocusManager::new());
+    focus.update(cx, |fm, cx| {
+        workspace.update(cx, |ws, cx| ws.set_focused_terminal(fm, "p".into(), vec![], cx));
+    });
+
+    let typed = Arc::new(Typed::default());
+    let terminals = TerminalsRegistry::default();
+    for id in ["claude", "shell"] {
+        let terminal = Terminal::new(id.into(), TerminalSize::default(), typed.clone(), ".".into());
+        terminals.lock().insert(id.into(), Arc::new(terminal));
+    }
+    let asked = Asked::default();
+    let composer = cx.new(|_| Composer::new("Reply"));
+    let views = cx.new(|_| PaneViews::default());
+    let layout = cx.new(|cx| {
+        let (broker, pane_move) = (cx.new(|_| RequestBroker::new()), cx.new(|_| PaneMoveState::default()));
+        LayoutContainer::new(
+            workspace.clone(),
+            focus.clone(),
+            broker,
+            window_id,
+            "p".into(),
+            ".".into(),
+            vec![],
+            Arc::new(Backend(typed.clone())),
+            terminals,
+            Default::default(),
+            pane_move,
+            views.clone(),
+            Some(asked.clone()),
+            |cx| cx.new(|_| gpui::Empty).into(),
+            cx,
+        )
+    });
+    let window = cx.open_window(size(px(600.0), px(600.0)), move |_, _| Root(layout));
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    // Opened as a terminal, switched to the chat while the layout shows.
+    let hosted = {
+        let composer = composer.clone();
+        PaneView {
+            view: composer.clone().into(),
+            focus: Rc::new(move |window, cx| composer.update(cx, |c, cx| c.focus(window, cx))),
+        }
+    };
+    let show = HashMap::from([("claude".to_string(), hosted)]);
+    vcx.update(|_, cx| views.update(cx, |v, cx| v.set(show, cx)));
+    vcx.run_until_parked();
+    typed.0.lock().clear();
+
+    let said = |vcx: &mut VisualTestContext| {
+        vcx.run_until_parked();
+        vcx.update(|_, cx| composer.read(cx).value(cx))
+    };
+    let sent = || std::mem::take(&mut *typed.0.lock());
+
+    vcx.simulate_input("hi");
+    assert_eq!(said(&mut vcx), "hi");
+    vcx.simulate_keystrokes(key("cmd-t", "ctrl-shift-t"));
+    assert_eq!(*asked.0.lock(), ["tab []"]);
+
+    // The daemon's answer: the new tab is in front and has the keyboard.
+    vcx.update(|_, cx| {
+        focus.update(cx, |fm, cx| {
+            workspace.update(cx, |ws, cx| {
+                let leaf = serde_json::from_value(terminal("shell")).unwrap();
+                ws.add_tab_with_leaf(fm, "p", &[], leaf, cx);
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("x");
+    assert_eq!(sent(), [("shell".to_string(), "x".to_string())]);
+    assert_eq!(said(&mut vcx), "hi");
+
+    // A click on the first tab: the chat is still there, message and all.
+    vcx.simulate_click(point(px(40.0), px(14.0)), Modifiers::default());
+    assert!(asked.0.lock().last().unwrap().starts_with("SetActiveTab"), "{:?}", asked.0.lock());
+    vcx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_active_tab("p", &[], 0, cx)));
+    vcx.run_until_parked();
+    vcx.simulate_input("!");
+    assert_eq!(said(&mut vcx), "hi!");
+    assert!(sent().is_empty());
+
+    // Another one, from inside the group.
+    vcx.simulate_keystrokes(key("cmd-t", "ctrl-shift-t"));
+    assert_eq!(asked.0.lock().last().unwrap(), "tab [0]");
+}
+
 /// Dragging over a question and its answer, and the copy key, with the keyboard
 /// in the message box as it always is.
 #[gpui::test]
