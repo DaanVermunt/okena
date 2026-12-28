@@ -115,7 +115,7 @@ pub fn pace(accounts: &[(&AiAccount, &History)]) -> Pace {
         }
     }
     let ratio = (session_points >= MIN_SESSION_POINTS_FOR_RATIO && weekly_points > 0.0)
-        .then(|| weekly_points / session_points);
+        .then_some(weekly_points / session_points);
     let mut per_hour: Vec<f64> = hours.into_values().collect();
     per_hour.sort_by(f64::total_cmp);
     let rate =

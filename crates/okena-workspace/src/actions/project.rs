@@ -1682,7 +1682,7 @@ impl Workspace {
         self.data
             .window(window_id)
             .and_then(|w| w.project_widths.get(project_id).copied())
-            .unwrap_or_else(|| 100.0 / visible_count as f32)
+            .unwrap_or(100.0 / visible_count as f32)
     }
 
     /// Return the persisted pixel scale for project-size weights.

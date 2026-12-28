@@ -34,7 +34,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.101.0"
 
       # Restore-only: the repo's Actions cache is at GitHub's 10 GB limit, and a
       # separate multi-GB test cache would evict main's other caches.

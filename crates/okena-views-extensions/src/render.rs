@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{h_flex, v_flex};
-use lyon::tessellation::StrokeOptions;
 use okena_core::extension::{
     ColumnKind, ExtActionDef, ExtBadge, ExtCell, ExtChart, ExtDetail, ExtInput, ExtNode,
     ExtProgress, ExtStat, ExtTab, ExtTable, ExtTree, ExtView, InputKind, TextStyle, Tone,
@@ -1531,10 +1530,12 @@ fn render_line_chart(chart: &ExtChart, t: &ThemeColors, cx: &App) -> AnyElement 
 }
 
 fn stroke(window: &mut Window, color: u32, width: f32, build: impl FnOnce(&mut PathBuilder)) {
-    let options = StrokeOptions::default()
-        .with_line_width(width)
-        .with_line_join(lyon::path::LineJoin::Round)
-        .with_line_cap(lyon::path::LineCap::Round);
+    let options = gpui::StrokeOptions {
+        line_width: width,
+        line_join: gpui::LineJoin::Round,
+        line_cap: gpui::LineCap::Round,
+        ..Default::default()
+    };
     let mut builder = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(options));
     build(&mut builder);
     if let Ok(path) = builder.build() {

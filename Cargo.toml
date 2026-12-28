@@ -4,9 +4,9 @@ resolver = "2"
 
 [workspace.dependencies]
 # GPUI Fast, the retained-mode GPUI, with GPUI Kit's component layer built on it.
-gpui = { package = "gpui-fast", version = "0.1.17" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.17" }
-gpui-component = { version = "0.10.0", features = ["gpui-fast"] }
+gpui = { package = "gpui-fast", version = "0.1.25" }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.25" }
+gpui-component = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
 
 [workspace.package]
 version = "0.31.0"
@@ -84,7 +84,7 @@ env_logger = "0.11"
 anyhow = "1.0"
 
 # Asset embedding (fonts/icons) in assets.rs.
-rust-embed = "8.5"
+rust-embed = { version = "8.5", features = ["include-exclude"] }
 
 [features]
 # Per-target default allocator: jemalloc on Unix (the `tikv-jemallocator` dep is

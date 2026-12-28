@@ -230,14 +230,18 @@ pub struct Okena {
     /// Ephemeral extras spawned at runtime, keyed by `WindowId::Extra(uuid)`.
     /// Populated by the workspace observer in `handle_extra_windows_changed`
     /// when `WorkspaceData.extra_windows` gains a new entry; the matching
-    /// `Entity<WindowView>` is registered immediately after `cx.open_window`
-    /// succeeds (see `extras.rs`).
+    /// `Entity<WindowView>` is registered once `cx.open_window` has
+    /// opened it (see `extras.rs`).
     extra_windows: HashMap<WindowId, Entity<WindowView>>,
     /// OS window handles for extras, keyed by `WindowId::Extra(uuid)`. Populated
     /// alongside `extra_windows` in `extras.rs::open_extra_window`. Same
     /// purpose as `main_window_handle` — focused-window resolution at the
     /// remote-bridge boundary (PRD cri 13).
     pub(super) extra_window_handles: HashMap<WindowId, AnyWindowHandle>,
+    /// Extras whose OS window was requested and is not registered yet. Opening
+    /// is asynchronous, so the extras observer reads this too: without it, a
+    /// workspace change in between would open the same extra twice.
+    opening_extra_windows: HashSet<WindowId>,
     pub(crate) workspace: Entity<Workspace>,
     pub(crate) terminals: TerminalsRegistry,
     /// Visible-project set the scrollback pass last acted on, so it can skip
@@ -457,6 +461,7 @@ impl Okena {
             main_window_handle,
             extra_windows: HashMap::new(),
             extra_window_handles: HashMap::new(),
+            opening_extra_windows: HashSet::new(),
             workspace: workspace.clone(),
             terminals,
             scrollback_visible_projects: parking_lot::Mutex::new(None),

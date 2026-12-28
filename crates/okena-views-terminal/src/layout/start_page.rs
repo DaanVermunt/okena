@@ -131,7 +131,7 @@ fn render_start_page_buttons<D: ActionDispatch>(
                 if let Some(dispatcher) = &dispatcher {
                     let launch = button
                         .as_ref()
-                        .map_or_else(|| Ok((ShellType::Default, None)), StartPageButton::launch);
+                        .map_or(Ok((ShellType::Default, None)), StartPageButton::launch);
                     match launch {
                         Ok((shell, command)) => {
                             let action = if show_start_page {

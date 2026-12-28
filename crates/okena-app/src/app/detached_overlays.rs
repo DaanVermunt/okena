@@ -79,5 +79,5 @@ where
             cx.new(|cx| new_root(view, window, cx))
         },
     )
-    .ok();
+    .detach_and_log_err(cx);
 }

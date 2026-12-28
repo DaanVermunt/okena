@@ -37,6 +37,7 @@ pub(crate) fn next_resize_viewer_id() -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::super::terminal_rendering::BatchedTextLine;
     use super::{

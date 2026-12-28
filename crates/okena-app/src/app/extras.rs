@@ -21,7 +21,9 @@ use crate::views::window::{WindowView, WindowViewEvent};
 use crate::window_root::new_root;
 use crate::workspace::state::{WindowBounds as PersistedWindowBounds, WindowId, WorkspaceData};
 use gpui::*;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -146,7 +148,7 @@ pub(super) fn resolve_extra_window_bounds(
 
 impl Okena {
     /// Workspace observer body: walk `extra_windows`, open an OS window for
-    /// each entry not yet tracked in `Okena.extra_windows`. Idempotent —
+    /// each entry not yet open or opening. Idempotent —
     /// re-firing the observer with no new entries is a no-op (the diff is
     /// empty).
     pub(super) fn handle_extra_windows_changed(&mut self, cx: &mut Context<Self>) {
@@ -163,7 +165,8 @@ impl Okena {
             self.pending_title_repaints.forget(window_id);
         }
 
-        let to_open = extras_to_open(&data, &opened);
+        let known: HashSet<WindowId> = opened.union(&self.opening_extra_windows).copied().collect();
+        let to_open = extras_to_open(&data, &known);
         if !to_open.is_empty() {
             log::info!("Opening {} extra window(s)", to_open.len());
         }
@@ -397,8 +400,10 @@ impl Okena {
                 })
             });
 
-        let mut opened_view = None;
-        let result = cx.open_window(
+        let opened_view = Rc::new(RefCell::new(None));
+        let built_view = opened_view.clone();
+        self.opening_extra_windows.insert(window_id);
+        let opening = cx.open_window(
             WindowOptions {
                 titlebar: if cfg!(target_os = "windows") {
                     None
@@ -423,11 +428,11 @@ impl Okena {
                 app_id: Some("okena".to_string()),
                 ..crate::app::base_window_options()
             },
-            |window, cx| {
+            move |window, cx| {
                 let view = cx.new(|cx| {
                     WindowView::new(window_id, workspace.clone(), terminals.clone(), window, cx)
                 });
-                opened_view = Some(view.clone());
+                *built_view.borrow_mut() = Some(view.clone());
 
                 window.on_next_frame(move |_window, _cx| {
                     log::info!("Extra window {window_id:?} received its first platform frame");
@@ -458,35 +463,58 @@ impl Okena {
             },
         );
 
-        // open_window is synchronous, so register before observers can run again.
-        match result {
-            Ok(handle) => {
-                let Some(view) = opened_view else {
-                    log::error!("Extra window {window_id:?} opened without a WindowView");
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    return;
-                };
-                let handle: AnyWindowHandle = handle.into();
-                self.extra_windows.insert(window_id, view.clone());
-                self.extra_window_handles.insert(window_id, handle);
-                cx.subscribe(&view, Okena::handle_window_view_event)
-                    .detach();
+        cx.spawn(async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update(cx, |this, cx| {
+                let view = opened_view.borrow_mut().take();
+                this.register_extra_window(window_id, result, view, cx);
+            });
+        })
+        .detach();
+    }
 
-                let remote_manager = self.remote_manager.clone();
-                let _ = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| {
-                        view.set_remote_manager(remote_manager, window, cx);
-                    });
-                });
-                log::info!(
-                    "Registered extra window {window_id:?} as GPUI window {}",
-                    handle.window_id().as_u64()
-                );
-            }
+    /// Record an extra whose OS window has finished opening.
+    fn register_extra_window(
+        &mut self,
+        window_id: WindowId,
+        result: anyhow::Result<WindowHandle<gpui_component::Root>>,
+        view: Option<Entity<WindowView>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.opening_extra_windows.remove(&window_id);
+        let handle: AnyWindowHandle = match result {
+            Ok(handle) => handle.into(),
             Err(error) => {
                 log::error!("Failed to open extra window {window_id:?}: {error}");
+                return;
             }
+        };
+        let Some(view) = view else {
+            log::error!("Extra window {window_id:?} opened without a WindowView");
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            return;
+        };
+        // Forgotten while it was opening: the observer had no handle to close.
+        if self.workspace.read(cx).data().window(window_id).is_none() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            return;
         }
+        self.extra_windows.insert(window_id, view.clone());
+        self.extra_window_handles.insert(window_id, handle);
+        cx.subscribe(&view, Okena::handle_window_view_event)
+            .detach();
+
+        let remote_manager = self.remote_manager.clone();
+        let _ = handle.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_remote_manager(remote_manager, window, cx);
+            });
+        });
+        log::info!(
+            "Registered extra window {window_id:?} as GPUI window {}",
+            handle.window_id().as_u64()
+        );
+        self.publish_windows(cx);
     }
 }
 
