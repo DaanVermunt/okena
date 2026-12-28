@@ -6,6 +6,7 @@
 use crate::hook_monitor::{HookMonitor, HookStatus};
 #[cfg(feature = "gpui")]
 use gpui::App;
+use okena_core::process::CommandSpec;
 use okena_state::HooksConfig;
 use okena_terminal::TerminalsRegistry;
 use okena_terminal::backend::{TerminalBackend, TerminalLaunchCommand, TerminalLaunchPlan};
@@ -412,31 +413,37 @@ pub fn terminal_hook_env(
     env
 }
 
-/// Build a `std::process::Command` for headless hook execution.
+/// Build the command for headless hook execution.
 /// Handles platform dispatch (sh -c / cmd /C), env vars, and cwd.
-fn build_headless_command(
-    command: &str,
-    env_vars: &HashMap<String, String>,
-) -> std::process::Command {
+///
+/// On Unix the hook gets the same extended `PATH` as a hook run in a
+/// terminal (`get_extended_path`: Homebrew, `/usr/local/bin`, `~/.cargo/bin`,
+/// …), unless `env_vars` sets one: Okena started from the Dock or a desktop
+/// entry inherits a minimal `PATH`, and `docker` or `npm` would not resolve.
+fn build_headless_command(command: &str, env_vars: &HashMap<String, String>) -> CommandSpec {
     #[cfg(unix)]
-    let mut cmd = okena_core::process::command("sh");
+    let mut spec = CommandSpec::new("sh").args(["-c", command]);
     #[cfg(unix)]
-    cmd.arg("-c").arg(command);
+    if !env_vars.contains_key("PATH") {
+        spec = spec.env("PATH", okena_terminal::session_backend::get_extended_path());
+    }
 
+    // `cmd` strips the outer pair of quotes and leaves the command as written.
+    // No `/S`: it would strip them also around a bare path with a space.
     #[cfg(windows)]
-    let mut cmd = okena_core::process::command("cmd");
-    #[cfg(windows)]
-    cmd.arg("/C").arg(command);
+    let mut spec = CommandSpec::new("cmd")
+        .arg("/C")
+        .raw_arg(format!("\"{command}\""));
 
     for (key, value) in env_vars {
-        cmd.env(key, value);
+        spec = spec.env(key, value);
     }
 
     if let Some(path) = env_vars.get("OKENA_PROJECT_PATH") {
-        cmd.current_dir(path);
+        spec = spec.current_dir(path);
     }
 
-    cmd
+    spec
 }
 
 /// Build a display label for a hook terminal tab.
@@ -634,13 +641,14 @@ fn run_hook(
     std::thread::spawn(move || {
         let start = Instant::now();
 
-        let cmd = build_headless_command(&command, &env_vars);
         // Long lane: a hook can run for minutes, so it must not contend for the
         // bus permits the git/services pollers need.
-        let spec = okena_core::process::CommandSpec::from_command(&cmd)
+        let spec = build_headless_command(&command, &env_vars)
             .lane(okena_core::process::Lane::Long)
             .label("hook")
-            .timeout(std::time::Duration::from_secs(300));
+            .timeout(std::time::Duration::from_secs(
+                okena_core::api::SYNC_HOOK_TIMEOUT_SECS,
+            ));
 
         match okena_core::process::run(spec) {
             Ok(output) => {
@@ -725,7 +733,9 @@ fn run_hook_sync(
         // Register exit waiter and block until the PTY process exits (5 min timeout)
         let rx = exit_reservation.bind(&terminal_id);
 
-        let exit_code = match rx.recv_timeout(std::time::Duration::from_secs(300)) {
+        let exit_code = match rx.recv_timeout(std::time::Duration::from_secs(
+            okena_core::api::SYNC_HOOK_TIMEOUT_SECS,
+        )) {
             Ok(exit_code) => exit_code,
             Err(error) => {
                 monitor.cancel_exit_waiter(&terminal_id);
@@ -771,23 +781,38 @@ fn run_hook_sync(
     }
 
     // Fallback: headless execution
+    run_headless_hook_sync(
+        command,
+        &env_vars,
+        monitor,
+        hook_type,
+        project_name,
+        std::time::Duration::from_secs(okena_core::api::SYNC_HOOK_TIMEOUT_SECS),
+    )?;
+    Ok(None)
+}
+
+/// The headless half of [`run_hook_sync`].
+fn run_headless_hook_sync(
+    command: &str,
+    env_vars: &HashMap<String, String>,
+    monitor: Option<&HookMonitor>,
+    hook_type: &'static str,
+    project_name: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
     let exec_id = monitor.map(|m| m.record_start(hook_type, command, project_name, None));
     let start = Instant::now();
 
-    let cmd = build_headless_command(command, &env_vars);
-    let spec = okena_core::process::CommandSpec::from_command(&cmd)
+    let spec = build_headless_command(command, env_vars)
         .lane(okena_core::process::Lane::Long)
         .label("hook")
-        .timeout(std::time::Duration::from_secs(300));
+        .timeout(timeout);
     let output = okena_core::process::run(spec).map_err(|e| {
-        let msg = format!("Failed to execute hook '{}': {}", command, e);
+        let message = describe_run_error(&e);
+        let msg = format!("Failed to execute hook '{command}': {message}");
         if let (Some(monitor), Some(id)) = (monitor, exec_id) {
-            monitor.record_finish(
-                id,
-                HookStatus::SpawnError {
-                    message: e.to_string(),
-                },
-            );
+            monitor.record_finish(id, HookStatus::SpawnError { message });
         }
         msg
     })?;
@@ -797,7 +822,7 @@ fn run_hook_sync(
         if let (Some(monitor), Some(id)) = (monitor, exec_id) {
             monitor.record_finish(id, HookStatus::Succeeded { duration });
         }
-        Ok(None)
+        Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let exit_code = output.status.code().unwrap_or(-1);
@@ -811,7 +836,49 @@ fn run_hook_sync(
                 },
             );
         }
-        Err(format!("Hook failed (exit {}): {}", exit_code, stderr,))
+        let tail = output_tail(&stderr, &String::from_utf8_lossy(&output.stdout));
+        Err(format!("Hook failed (exit {exit_code}): {tail}"))
+    }
+}
+
+/// Why a hook could not run to its end, with the [`output_tail`] of one that
+/// was killed at its timeout.
+fn describe_run_error(error: &std::io::Error) -> String {
+    let tail = okena_core::process::ProcessTimeout::from_error(error)
+        .map(|timeout| {
+            output_tail(
+                &String::from_utf8_lossy(timeout.stderr()),
+                &String::from_utf8_lossy(timeout.stdout()),
+            )
+        })
+        .unwrap_or_default();
+    if tail.is_empty() {
+        error.to_string()
+    } else {
+        format!("{error}: {tail}")
+    }
+}
+
+/// The end of a failed hook's output for its error message: the last
+/// [`OUTPUT_TAIL_LINES`] lines (at most [`OUTPUT_TAIL_CHARS`] characters) of
+/// stderr, or of stdout when stderr is empty (many tools report there).
+fn output_tail(stderr: &str, stdout: &str) -> String {
+    const OUTPUT_TAIL_LINES: usize = 20;
+    const OUTPUT_TAIL_CHARS: usize = 2000;
+    let text = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(OUTPUT_TAIL_LINES);
+    let tail = lines[start..].join("\n");
+    let count = tail.chars().count();
+    if count <= OUTPUT_TAIL_CHARS {
+        tail
+    } else {
+        let cut: String = tail.chars().skip(count - OUTPUT_TAIL_CHARS).collect();
+        format!("…{cut}")
     }
 }
 
@@ -1951,6 +2018,118 @@ mod tests {
     fn run_hook_sync_returns_err_for_false() {
         let result = run_hook_sync_bare("false", HashMap::new());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn failed_sync_hook_error_carries_the_output_tail() {
+        let (stdout_hook, stderr_hook) = if cfg!(windows) {
+            (
+                "echo to-stdout& exit 3",
+                "echo noise& echo to-stderr 1>&2& exit 4",
+            )
+        } else {
+            (
+                "echo to-stdout; exit 3",
+                "echo noise; echo to-stderr >&2; exit 4",
+            )
+        };
+        let error = run_hook_sync_bare(stdout_hook, HashMap::new())
+            .err()
+            .expect("exit 3 fails");
+        assert!(
+            error.contains("exit 3") && error.contains("to-stdout"),
+            "{error}"
+        );
+        let error = run_hook_sync_bare(stderr_hook, HashMap::new())
+            .err()
+            .expect("exit 4 fails");
+        assert!(
+            error.contains("to-stderr") && !error.contains("noise"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn headless_hooks_run_a_command_with_double_quotes_as_written() {
+        let dir = std::env::temp_dir().join(format!("okena hook quotes {}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create a directory with spaces");
+        let output = dir.join("out.txt");
+        let command = format!("echo \"a  b\"> \"{}\"", output.display());
+
+        run_hook_sync_bare(&command, HashMap::new()).expect("the hook succeeds");
+
+        let written = std::fs::read_to_string(&output).expect("the hook wrote to the quoted path");
+        // `echo` of `cmd` prints the quotes, the one of `sh` never sees them.
+        let expected = if cfg!(windows) { "\"a  b\"" } else { "a  b" };
+        assert_eq!(written.trim_end(), expected);
+
+        #[cfg(windows)]
+        {
+            let script = dir.join("clean up.bat");
+            std::fs::write(&script, "@exit /b 0\r\n").expect("write the script");
+            run_hook_sync_bare(&script.display().to_string(), HashMap::new())
+                .expect("a bare path with a space runs without quotes");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_headless_hook_error_carries_the_output_tail() {
+        let monitor = HookMonitor::new();
+        let error = run_headless_hook_sync(
+            "yes filler | head -n 20000; echo waiting-for-db; sleep 30",
+            &HashMap::new(),
+            Some(&monitor),
+            "before_worktree_remove",
+            "app",
+            std::time::Duration::from_secs(1),
+        )
+        .expect_err("the hook outlives its timeout");
+        assert!(
+            error.contains("timed out") && error.ends_with("waiting-for-db"),
+            "{error}"
+        );
+        assert!(error.len() < 2500, "{} bytes", error.len());
+        let history = monitor.history();
+        assert!(
+            matches!(&history[0].status, HookStatus::SpawnError { message }
+                if message.contains("timed out") && message.contains("waiting-for-db")),
+            "{:?}",
+            history[0].status
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_hooks_get_the_extended_path_unless_they_set_one() {
+        fn path_of(spec: &CommandSpec) -> Option<String> {
+            let (_, value) = spec.env.iter().find(|(key, _)| key == "PATH")?;
+            Some(value.clone())
+        }
+        let spec = build_headless_command("true", &HashMap::new());
+        assert_eq!(
+            path_of(&spec),
+            Some(okena_terminal::session_backend::get_extended_path())
+        );
+        let explicit = HashMap::from([("PATH".to_string(), "/custom/bin".to_string())]);
+        let spec = build_headless_command("true", &explicit);
+        assert_eq!(path_of(&spec).as_deref(), Some("/custom/bin"));
+    }
+
+    #[test]
+    fn output_tail_keeps_the_last_lines_and_bounds_length() {
+        let many: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        let tail = output_tail("", &many);
+        assert!(
+            tail.starts_with("line 11\n") && tail.ends_with("line 30"),
+            "{tail}"
+        );
+        let long = "x".repeat(5000);
+        let tail = output_tail(&long, "");
+        assert_eq!(tail.chars().count(), 2001);
+        assert!(tail.starts_with('…'));
+        assert_eq!(output_tail("  \n", " out \n"), "out");
     }
 
     #[test]

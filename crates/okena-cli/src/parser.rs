@@ -2,7 +2,7 @@
 //!
 //! [`Cli`] is the top-level parser; [`Command`] enumerates every subcommand.
 //! `try_handle_cli` claims every invocation that is not a GUI launch (see
-//! `cli_args`), so a mistyped or unknown subcommand fails here instead of
+//! `StartupArgs`), so a mistyped or unknown subcommand fails here instead of
 //! launching the GUI.
 
 use clap::{Parser, Subcommand};
@@ -139,6 +139,11 @@ pub enum Command {
     Ai {
         #[command(subcommand)]
         cmd: AiCmd,
+    },
+    /// Processes the daemon looks after (orphaned dev servers and the like)
+    Processes {
+        #[command(subcommand)]
+        cmd: ProcessesCmd,
     },
     /// Identify the current terminal and project (uses $OKENA_TERMINAL_ID)
     Whoami {
@@ -830,6 +835,28 @@ pub enum AiCmd {
 }
 
 #[derive(Subcommand)]
+pub enum ProcessesCmd {
+    /// Orphaned processes whose deleted working directory lay in a project,
+    /// a worktree directory or a removed checkout (dry run by default)
+    ///
+    /// One tab-separated line per process: pid, name, cwd, argv. With
+    /// `--kill`: pid, outcome (`terminated`, `killed`, `survived`, `gone`,
+    /// `skipped`), name, cwd, argv. Only detached processes whose parent is
+    /// gone qualify; never listed: processes younger than 60 s, ones attached
+    /// to a live terminal, apps from an `.app` bundle, and protected programs
+    /// (Okena, Claude, Codex, Docker, terminal multiplexers, editors,
+    /// browsers, and `process_sweep.protected_names`).
+    Orphans {
+        /// Stop them: SIGTERM, then SIGKILL after 3 s
+        #[arg(long)]
+        kill: bool,
+        /// Output the daemon's JSON reply instead
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum ServiceCmd {
     /// Start a service
     Start {
@@ -1300,6 +1327,38 @@ mod tests {
                 .map(|e| e.kind())
                 .expect("version exits via an error");
             assert_eq!(kind, clap::error::ErrorKind::DisplayVersion, "{form}");
+        }
+    }
+
+    #[test]
+    fn version_flags_as_the_first_payload_token_are_forwarded() {
+        for flag in ["--version", "-V"] {
+            for command in ["run", "send"] {
+                let cli = Cli::try_parse_from(["okena", command, "t1", flag])
+                    .unwrap_or_else(|error| panic!("{command} must forward {flag}: {error}"));
+                let payload = match cli.command {
+                    Command::Run { command, .. } => command,
+                    Command::Send { text, .. } => text,
+                    _ => panic!("expected run or send"),
+                };
+                assert_eq!(payload, [flag]);
+            }
+            let cli = Cli::try_parse_from(["okena", "claude", "prompt", "t1", flag])
+                .unwrap_or_else(|error| panic!("claude prompt must forward {flag}: {error}"));
+            match cli.command {
+                Command::Claude {
+                    cmd: ClaudeCmd::Prompt { text, .. },
+                } => assert_eq!(text, [flag]),
+                _ => panic!("expected claude prompt"),
+            }
+            let cli = Cli::try_parse_from(["okena", "claude", "start", "t1", "--", flag])
+                .unwrap_or_else(|error| panic!("claude start must forward {flag}: {error}"));
+            match cli.command {
+                Command::Claude {
+                    cmd: ClaudeCmd::Start { claude_args, .. },
+                } => assert_eq!(claude_args, [flag]),
+                _ => panic!("expected claude start"),
+            }
         }
     }
 

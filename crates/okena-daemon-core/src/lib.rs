@@ -53,6 +53,7 @@ pub mod machines;
 pub mod memory_poll;
 pub mod my_prs;
 pub mod observers;
+pub mod process_sweep;
 pub mod pty_loop;
 pub mod reactor;
 pub mod secret_files;

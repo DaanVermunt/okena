@@ -2042,11 +2042,13 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
                 force,
             }
         }
-        ActionRequest::ForceRemoveWorktreeProject { project_id } => {
-            ActionRequest::ForceRemoveWorktreeProject {
-                project_id: s(&project_id),
-            }
-        }
+        ActionRequest::ForceRemoveWorktreeProject {
+            project_id,
+            ignore_failed_hook,
+        } => ActionRequest::ForceRemoveWorktreeProject {
+            project_id: s(&project_id),
+            ignore_failed_hook,
+        },
         ActionRequest::CloseWorktree {
             project_id,
             merge,
@@ -2239,6 +2241,7 @@ fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest
         | ActionRequest::TaskConnectionRemove { .. }
         | ActionRequest::ClaudeAccounts { .. }
         | ActionRequest::AiProxy { .. }
+        | ActionRequest::SweepProcesses { .. }
         | ActionRequest::SupervisorStatus
         | ActionRequest::AutomationsSetSecret { .. }
         | ActionRequest::AutomationsIntegrations

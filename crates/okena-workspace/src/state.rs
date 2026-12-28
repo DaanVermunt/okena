@@ -29,10 +29,11 @@ pub use okena_state::agent_order;
 pub use okena_state::session_cleanup;
 pub use okena_state::agent_tree;
 pub use okena_state::{
-    AgentListView, AgentRole, AgentSortMode, CanvasPoint, CanvasViewport, DropZone, FocusedTerminalState,
-    FolderData, HookTerminalEntry, HookTerminalStatus, NameSource, PendingWorktreeClose, ProjectData,
-    ProjectLayoutMode, ProjectsView, SidebarTreeState, WindowBounds, WindowId, WindowState, WorkspaceData,
-    WorktreeMetadata, now_unix_seconds,
+    AgentListView, AgentRole, AgentSortMode, CanvasPoint, CanvasViewport, DropZone,
+    FocusedTerminalState, FolderData, HookTerminalEntry, HookTerminalStatus, MergedBranch,
+    NameSource, PendingWorktreeClose, ProjectData, ProjectLayoutMode, ProjectsView,
+    SidebarTreeState, WindowBounds, WindowId, WindowState, WorkspaceData, WorktreeMetadata,
+    now_unix_seconds,
 };
 
 /// What a window is focused on, captured before a sync reshapes the layout.
@@ -2937,12 +2938,18 @@ impl Workspace {
     }
 
     /// Register a pending worktree close that will execute when the hook terminal exits.
-    pub fn register_pending_worktree_close(&mut self, pending: PendingWorktreeClose) {
+    /// `checkout` is the one the close was decided for, verified before the hook
+    /// started; the removal refuses any other.
+    pub fn register_pending_worktree_close(
+        &mut self,
+        pending: PendingWorktreeClose,
+        checkout: Option<okena_git::VerifiedWorktree>,
+    ) {
         // Set the wire-facing marker so clients render "Closing…" authoritatively
         // for the whole before-remove hook window (not just off their optimistic
         // flag), and so an abort that clears it heals the row.
         self.set_project_closing_flag(&pending.project_id, true);
-        self.lifecycle.register_pending_close(pending);
+        self.lifecycle.register_pending_close(pending, checkout);
     }
 
     /// Take a pending worktree close for the given terminal ID (removes it).
@@ -3944,14 +3951,15 @@ mod workspace_tests {
             },
         );
         let mut workspace = Workspace::new(make_workspace_data(vec![project], vec!["wt1"]));
-        workspace.register_pending_worktree_close(crate::state::PendingWorktreeClose {
-            project_id: "wt1".into(),
-            hook_terminal_id: "hook-1".into(),
-            branch: "feature".into(),
-            main_repo_path: "/tmp".into(),
-            did_stash: false,
-            delete_branch: false,
-        });
+        workspace.register_pending_worktree_close(
+            crate::state::PendingWorktreeClose {
+                project_id: "wt1".into(),
+                hook_terminal_id: "hook-1".into(),
+                did_stash: false,
+                branch_to_delete: None,
+            },
+            None,
+        );
         assert!(workspace.is_project_closing("wt1"));
         assert!(workspace.project("wt1").unwrap().is_closing);
 

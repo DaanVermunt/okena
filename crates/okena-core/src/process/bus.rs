@@ -32,6 +32,58 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+/// Most bytes of each stream a [`ProcessTimeout`] keeps.
+const TIMEOUT_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// The payload of the `TimedOut` error of [`super::run`]: the end of what the
+/// process printed before it was killed. Its message and `Debug` leave the
+/// output out: callers log them, and output can hold secrets.
+pub struct ProcessTimeout {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl ProcessTimeout {
+    fn new(stdout: Vec<u8>, stderr: Vec<u8>) -> Self {
+        let tail = |mut bytes: Vec<u8>| {
+            bytes.drain(..bytes.len().saturating_sub(TIMEOUT_OUTPUT_BYTES));
+            bytes.shrink_to_fit();
+            bytes
+        };
+        Self {
+            stdout: tail(stdout),
+            stderr: tail(stderr),
+        }
+    }
+
+    /// The timeout behind an error of [`super::run`], if it was one.
+    pub fn from_error(error: &std::io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    pub fn stdout(&self) -> &[u8] {
+        &self.stdout
+    }
+
+    pub fn stderr(&self) -> &[u8] {
+        &self.stderr
+    }
+}
+
+impl std::fmt::Display for ProcessTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("process timed out")
+    }
+}
+
+impl std::fmt::Debug for ProcessTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessTimeout").finish_non_exhaustive()
+    }
+}
+
+impl std::error::Error for ProcessTimeout {}
+
 /// Execution lane. Each lane is an independent bounded worker pool, so work in
 /// one lane can never consume the permits another lane needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +186,10 @@ impl std::fmt::Debug for StderrSink {
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
+    /// Appended to the command line after `args`, unquoted. For `cmd.exe`,
+    /// which does not read the `\"` that `args` quoting produces.
+    #[cfg(windows)]
+    pub raw_arg: Option<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
     pub timeout: Option<Duration>,
@@ -154,6 +210,8 @@ impl CommandSpec {
         Self {
             program: program.into(),
             args: Vec::new(),
+            #[cfg(windows)]
+            raw_arg: None,
             cwd: None,
             env: Vec::new(),
             timeout: None,
@@ -175,6 +233,12 @@ impl CommandSpec {
         S: Into<String>,
     {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    #[cfg(windows)]
+    pub fn raw_arg(mut self, raw_arg: impl Into<String>) -> Self {
+        self.raw_arg = Some(raw_arg.into());
         self
     }
 
@@ -245,6 +309,8 @@ impl CommandSpec {
         Self {
             program,
             args,
+            #[cfg(windows)]
+            raw_arg: None,
             cwd,
             env,
             timeout: None,
@@ -269,6 +335,11 @@ impl CommandSpec {
             s.push(' ');
             s.push_str(a);
         }
+        #[cfg(windows)]
+        if let Some(raw_arg) = &self.raw_arg {
+            s.push(' ');
+            s.push_str(raw_arg);
+        }
         if let Some(cwd) = &self.cwd {
             use std::fmt::Write as _;
             let _ = write!(s, " (cwd={})", cwd.display());
@@ -279,6 +350,11 @@ impl CommandSpec {
     fn build(&self) -> std::process::Command {
         let mut cmd = super::command(&self.program);
         cmd.args(&self.args);
+        #[cfg(windows)]
+        if let Some(raw_arg) = &self.raw_arg {
+            use std::os::windows::process::CommandExt as _;
+            cmd.raw_arg(raw_arg);
+        }
         if let Some(cwd) = &self.cwd {
             cmd.current_dir(cwd);
         }
@@ -667,11 +743,11 @@ fn spawn_and_collect(spec: &CommandSpec, ctl: &Arc<JobControl>) -> std::io::Resu
             && Instant::now() >= deadline
         {
             terminate_and_reap(&tree, &mut child);
-            let _ = out_reader.join();
-            let _ = err_reader.join();
+            let stdout = out_reader.join().unwrap_or_default();
+            let stderr = err_reader.join().unwrap_or_default();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "process timed out",
+                ProcessTimeout::new(stdout, stderr),
             ));
         }
 

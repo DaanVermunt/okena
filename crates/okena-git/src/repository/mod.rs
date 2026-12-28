@@ -43,9 +43,10 @@ pub use upstream::{current_upstream, fast_forward_to_upstream, origin_url, push_
 pub use branch::{
     BranchDetail, BranchList, UpstreamState, checked_out_branch, checkout_local_branch,
     checkout_remote_branch, create_and_checkout_branch, delete_local_branch, delete_remote_branch,
-    discard_file_changes, fetch_all, force_delete_local_branch,
-    get_available_branches_for_worktree, get_default_branch, is_branch_merged, list_branches,
-    list_branches_classified, merge_branch, push_branch, rebase_onto, resolve_base_ref,
+    discard_file_changes, fetch_all, force_delete_local_branch, get_available_branches_for_worktree,
+    get_default_branch, has_merge_commits_outside, is_ancestor, is_branch_merged, list_branches,
+    list_branches_classified, local_branch_tip, merge_branch, push_branch, rebase_onto,
+    remote_branch_tip, resolve_base_ref,
     resolve_review_base, stage_file, stash_changes, stash_pop, unstage_file,
 };
 pub use ci::{

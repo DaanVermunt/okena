@@ -474,7 +474,15 @@ pub(super) fn remove_worktree_project(
         return ActionResult::Err("worktree is already closing".to_string());
     }
     let global_hooks = settings.hooks.clone();
-    match ws.remove_worktree_project(focus_manager, &project_id, force, &global_hooks, cx) {
+    let protected = settings.process_sweep.protection();
+    match ws.remove_worktree_project(
+        focus_manager,
+        &project_id,
+        force,
+        &global_hooks,
+        &protected,
+        cx,
+    ) {
         Ok(()) => ActionResult::Ok(None),
         Err(error) => ActionResult::Err(error),
     }
@@ -494,7 +502,14 @@ pub(super) fn force_remove_worktree_project(
         return ActionResult::Err("worktree is already closing".to_string());
     }
     let global_hooks = settings.hooks.clone();
-    match ws.force_remove_worktree_project(focus_manager, &project_id, &global_hooks, cx) {
+    let protected = settings.process_sweep.protection();
+    match ws.force_remove_worktree_project(
+        focus_manager,
+        &project_id,
+        &global_hooks,
+        &protected,
+        cx,
+    ) {
         Ok(()) => ActionResult::Ok(None),
         Err(error) => ActionResult::Err(error),
     }
@@ -522,6 +537,7 @@ pub(super) fn close_worktree(
             push,
             delete_branch,
             &settings.hooks,
+            &settings.process_sweep.protection(),
             cx,
         )
     })

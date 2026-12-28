@@ -27,7 +27,7 @@ pub use okena_core::worktree_setup::{
 };
 pub use okena_layout::{LayoutNode, SplitDirection};
 pub use toast::{Toast, ToastAction, ToastActionStyle, ToastLevel};
-pub use transient::{DropZone, FocusedTerminalState, PendingWorktreeClose};
+pub use transient::{DropZone, FocusedTerminalState, MergedBranch, PendingWorktreeClose};
 pub use window_id::WindowId;
 pub use window_state::{
     AgentListView, AgentSortMode, CanvasPoint, CanvasViewport, ProjectLayoutMode, ProjectSortMode, ProjectsView,

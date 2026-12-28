@@ -406,7 +406,7 @@ Controls default behavior when creating and closing git worktrees:
 | `worktree.default_stash` | bool | `false` | Stash changes on close |
 | `worktree.default_fetch` | bool | `true` | Fetch from remote on close |
 | `worktree.default_push` | bool | `false` | Push branch on close |
-| `worktree.default_delete_branch` | bool | `false` | Delete branch after close |
+| `worktree.default_delete_branch` | bool | `false` | Delete the merged branch after a close with merge |
 | `worktree.auto_track` | bool | `false` | Opt-in. Add worktrees created outside Okena to the sidebar. See [worktrees](worktrees.md#worktrees-created-outside-okena) |
 | `worktree.auto_track_ignore` | string[] | `[".claude/worktrees/agent-*"]` | Globs that discovery leaves alone, over the checkout path relative to the repository root |
 | `worktree.show_hidden_when_focused` | bool | `false` | Clicking a project also shows its worktrees hidden with the eye toggle. Off: the zoom shows only the visible ones. See [worktrees](worktrees.md#sidebar-integration) |
@@ -555,6 +555,26 @@ user's own OpenCode config.
 
 The old `harness.agent_args` is no longer read; a file that still has it loads,
 and the key is dropped on the next save.
+
+#### Process Sweep
+
+The daemon's periodic sweep of orphaned processes whose working directory was deleted, and the programs it and worktree removal never stop. See [process sweep](process-sweep.md):
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `process_sweep.enabled` | bool | `true` | Run the orphan sweep. Worktree removal stops leftover processes either way |
+| `process_sweep.interval_secs` | u32 | `300` | Seconds between passes, clamped to 60–3600. Read every 30 s |
+| `process_sweep.protected_names` | string[] | `[]` | Program names never stopped, on top of the built-in ones (Okena, Claude, Codex, Docker, terminal multiplexers, editors, browsers). Case-insensitive whole-word match, see [what is never touched](process-sweep.md#what-is-never-touched). Applies to the sweep and to worktree removal |
+
+```json
+{
+  "process_sweep": {
+    "enabled": true,
+    "interval_secs": 300,
+    "protected_names": ["vault", "syncthing"]
+  }
+}
+```
 
 ---
 

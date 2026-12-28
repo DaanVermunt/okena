@@ -819,7 +819,7 @@ pub fn execute_action(
         ActionRequest::RemoveWorktreeProject { project_id, force } => {
             project::remove_worktree_project(ws, focus_manager, project_id, force, settings, cx)
         }
-        ActionRequest::ForceRemoveWorktreeProject { project_id } => {
+        ActionRequest::ForceRemoveWorktreeProject { project_id, .. } => {
             project::force_remove_worktree_project(ws, focus_manager, project_id, settings, cx)
         }
         ActionRequest::CloseWorktree {
@@ -1497,6 +1497,7 @@ pub fn execute_action(
         | ActionRequest::ListActions
         | ActionRequest::InvokeAction { .. }
         | ActionRequest::ClaudeAccounts { .. }
+        | ActionRequest::SweepProcesses { .. }
         | ActionRequest::AiProxy { .. } => {
             ActionResult::Err("app-scoped action must be handled by the remote bridge".to_string())
         }

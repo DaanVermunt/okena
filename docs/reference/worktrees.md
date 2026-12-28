@@ -311,7 +311,7 @@ Right-click a worktree project and select **Close Worktree** to open the close d
 |--------|-------------|---------|
 | **Stash changes** | Stashes uncommitted changes before merging | Off |
 | **Fetch remote** | Runs `git fetch --all` before rebasing | On |
-| **Merge into default branch** | Checks out the default branch (main/master) in the main repo and merges the worktree's branch | Off |
+| **Merge into default branch** | Merges the worktree's branch into the default branch (main/master), which the main repo must have checked out | Off |
 | **Push target branch** | Pushes the default branch after merging | Off |
 | **Delete branch** | Deletes the local and remote branch after merging | Off |
 
@@ -320,22 +320,71 @@ The close workflow runs these steps in order:
 1. Stash changes (if enabled and worktree is dirty)
 2. Fetch from remotes (if enabled)
 3. Rebase onto default branch in the worktree (if merge enabled)
-4. Checkout default branch in main repo and merge (if merge enabled)
+4. Merge into the default branch in the main repo (if merge enabled); refused when another branch is checked out there
 5. Push the default branch (if enabled)
-6. Delete the local and remote branch (if enabled)
-7. Run the `worktree_closing` hook (if configured)
-8. Remove the worktree directory and prune git metadata
+6. Run the `before_worktree_remove` hook (if configured)
+7. Remove the worktree directory and prune git metadata
+8. Delete the merged branch, local and remote (if enabled)
 9. Run the `worktree_removed` hook (if configured)
 
-If any step fails, the operation stops and displays an error. Failed rebases are automatically aborted. Failed stashes are popped to restore the working state.
+If any step fails, the operation stops and displays an error, except a failed push or `post_merge` hook, which is only logged, and a branch that cannot be deleted, which shows a warning. Failed rebases are automatically aborted. Failed stashes are popped to restore the working state.
+
+The checkout to remove is fixed when the close starts. If a hook, or anything
+else, puts another checkout at its path meanwhile, the close is refused before
+anything is deleted and that checkout stays. The check comes after the rebase and
+the merge. Only the branch that was merged is deleted, also when a hook
+switched the checkout to another one, and only while everything on it is merged; a
+close without a merge deletes none.
+
+The remote branch is checked first and deleted only when every commit on it was
+merged, as it is or rebased by the close, and it did not move since. Otherwise,
+or when origin cannot be reached, it stays and the warning says why. So a branch
+stays when a colleague pushed to it, when it was rebased before the close and not
+pushed since, or when it holds merge commits, which the rebase leaves out.
 
 Worktree removal uses a fast path: it deletes the directory directly and runs `git worktree prune`, which is significantly faster than `git worktree remove` (which performs expensive status checks).
+
+A locked worktree (`git worktree lock`) is refused on every route, also with
+force, before any hook, merge or teardown runs; the error names the lock
+reason. Run `git worktree unlock` first. `okena worktree rm` without `--force`
+also refuses a checkout with uncommitted changes or with submodules, as Git
+does.
+
+The `before_worktree_remove` hook runs before anything is torn down, on every
+route that deletes a checkout: in a hook terminal for Close Worktree,
+headless for `okena worktree rm` and force-remove (there before the check for
+Compose containers still using the checkout, so the hook can stop them). A
+non-zero exit or a timeout keeps the worktree, its terminals and its row; see
+[hooks](hooks.md#before_worktree_remove).
+
+A checkout Git no longer tracks can be deleted only by force-remove, the
+**Delete Folder** button the close dialog shows after the close has failed. A
+hook that uses Git always fails there. The removal is then refused as well, with
+the hook's error, and the button changes to **Delete Anyway**: that second
+confirmation runs the hook again and goes on even if it fails.
 
 Before deleting the checkout, Okena kills the worktree's terminals and waits up
 to 5 s for their processes to exit. If it cannot confirm that, the worktree is
 kept and the error says its processes "could not be verified as stopped": the
 close dialog shows it as a toast, and `okena worktree rm` exits 75. Retry after
 a few seconds.
+
+Processes that escaped the terminals (a dev server a hook started with
+`& disown`) are stopped next: after the close hooks and before Git touches the
+checkout, every process whose own working directory is inside the checkout
+gets `SIGTERM`, then `SIGKILL` after 3 s. Never touched: processes attached to
+a live terminal (a shell or editor of yours sitting in the checkout), apps
+from an `.app` bundle outside it, Okena, the agents, Docker, terminal
+multiplexers, editors, browsers and the programs listed in
+`process_sweep.protected_names`. A failure here does not block the removal.
+A `before_worktree_remove` hook can change what the first checks saw. After it,
+and before terminals and services stop, Okena checks again that the path still
+leads to the checkout the removal was asked for and that Git would not refuse
+it; the first of these and the lock are checked once more right before this
+step. A checkout that the hook moved, replaced (also by a symlink) or created
+again at the same path is refused with nothing stopped.
+See
+[process sweep](process-sweep.md#worktree-removal).
 
 ## Monorepo Support
 
