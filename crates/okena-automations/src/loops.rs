@@ -16,6 +16,9 @@
 //!   and the fact stays new until it stops.
 //! - Waiting on CI, a reviewer or GitHub's merge spends nothing. The budget
 //!   (`max_nudges`) counts nudges only, and running out ends the loop failed.
+//! - While a revision of the spec is not through for its ticket the PR is
+//!   held: auto-merge is not armed, one that is armed is disarmed, and a
+//!   `reviewed` loop does not end.
 //! - `reviewed` ends when the PR is approved, CI is green and no thread is
 //!   open. `merged` ends only when GitHub says MERGED.
 //!
@@ -204,7 +207,13 @@ pub struct Observed {
     pub agent: AgentFacts,
     /// `None`: no PR found for the session yet.
     pub pr: Option<PrFacts>,
+    /// A spec revision the agent has not confirmed holds the merge
+    /// (`okena_core::factory::Revision::holds_merge`).
+    pub held: bool,
 }
+
+/// The loop's detail while its merge is held.
+const HELD: &str = "held: a revision of the spec is not through for its ticket";
 
 /// Which nudge: each is a flow in the knowledge store (`loop-*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,7 +347,21 @@ pub fn decide(
     let behind = pr.merge_state == MergeState::Behind;
     let changes_requested = pr.review_decision == Some(ReviewDecision::ChangesRequested);
 
+    if observed.held {
+        // Whoever armed it: the PR is not what the spec asks for any more.
+        if pr.auto_merge || state.auto_merge_armed {
+            out.push(LoopAction::DisarmAutoMerge);
+            state.auto_merge_armed = false;
+        }
+        // Armed again on the same head once it is let go.
+        state.armed_sha = None;
+        state.detail = HELD.to_string();
+    } else if state.detail == HELD {
+        state.detail.clear();
+    }
+
     if state.goal == LoopGoal::Reviewed
+        && !observed.held
         && pr.approved
         && ci_green
         && pr.unresolved_threads == 0
@@ -389,7 +412,7 @@ pub fn decide(
         waiting.push("GitHub has not merged it yet".to_string());
     }
     state.waiting_on = Some(
-        if !for_agent.is_empty() {
+        if !for_agent.is_empty() || observed.held {
             "agent"
         } else if ci_running || pr.ci == Some(CiStatus::Pending) {
             "ci"
@@ -403,6 +426,7 @@ pub fn decide(
 
     // Supervisor chores, which never spend the budget.
     if state.goal == LoopGoal::Merged
+        && !observed.held
         && !draft
         && !pr.auto_merge
         && state.armed_sha.as_deref() != Some(pr.head_sha.as_str())
@@ -996,6 +1020,7 @@ mod tests {
         config: LoopsConfig,
         rotation: usize,
         now: i64,
+        held: bool,
     }
 
     impl Timeline {
@@ -1005,6 +1030,7 @@ mod tests {
                 config: config(),
                 rotation: 0,
                 now: 0,
+                held: false,
             }
         }
 
@@ -1014,6 +1040,7 @@ mod tests {
                 now: self.now,
                 agent,
                 pr: pr.cloned(),
+                held: self.held,
             };
             decide(&mut self.state, &self.config, &observed, &mut self.rotation)
         }
@@ -1031,6 +1058,39 @@ mod tests {
 
     fn count(actions: &[LoopAction], pred: impl Fn(&LoopAction) -> bool) -> usize {
         actions.iter().filter(|a| pred(a)).count()
+    }
+
+    #[test]
+    fn a_held_pr_is_disarmed_and_armed_again_once_the_revision_is_confirmed() {
+        let armed = |a: &[LoopAction]| count(a, |a| *a == LoopAction::ArmAutoMerge);
+        let disarmed = |a: &[LoopAction]| count(a, |a| *a == LoopAction::DisarmAutoMerge);
+        let mut t = Timeline::new(LoopGoal::Merged);
+        let mut p = pr();
+        assert_eq!(armed(&t.tick(working(), Some(&p))), 1);
+        p.auto_merge = true;
+        t.held = true;
+        let a = t.tick(working(), Some(&p));
+        assert_eq!((disarmed(&a), armed(&a)), (1, 0));
+        p.auto_merge = false;
+        let a = t.tick(working(), Some(&p));
+        assert_eq!((disarmed(&a), armed(&a)), (0, 0), "off already");
+        t.held = false;
+        assert_eq!(armed(&t.tick(working(), Some(&p))), 1, "same head, let go");
+    }
+
+    #[test]
+    fn a_reviewed_loop_does_not_finish_while_held() {
+        let mut t = Timeline::new(LoopGoal::Reviewed);
+        let mut p = pr();
+        green(&mut p);
+        p.approved = true;
+        p.review_decision = Some(ReviewDecision::Approved);
+        t.held = true;
+        t.tick(working(), Some(&p));
+        assert!(!t.state.phase.is_finished());
+        t.held = false;
+        t.tick(working(), Some(&p));
+        assert_eq!(t.state.phase, LoopPhase::Done);
     }
 
     #[test]
@@ -1245,6 +1305,7 @@ mod tests {
             now: 10,
             agent: idle(),
             pr: Some(p.clone()),
+            held: false,
         };
         let a = decide(&mut other, &t.config, &observed, &mut t.rotation);
         assert!(a.contains(&LoopAction::RequestReviewer("bob".into())));
