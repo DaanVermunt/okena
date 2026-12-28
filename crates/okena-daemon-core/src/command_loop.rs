@@ -65,7 +65,7 @@ use okena_core::api::{
     ActionRequest, ApiGitStatus, ApiServiceInfo, ApiWindow, BEFORE_REMOVE_HOOK_FAILED,
     CommandResult, WorktreeLayout,
 };
-use okena_core::claude_remote::{ApiClaudeStartupDialog, ClaudeTerminalInfo};
+use okena_core::claude_remote::{ApiClaudeStartupDialog, ClaudeStatusLine, ClaudeTerminalInfo};
 use okena_core::git_poll::{GitPollTrigger, git_poll_trigger_for_action};
 use okena_remote_server::bridge::{BridgeMessage, BridgeReceiver, RemoteCommand};
 use okena_remote_server::claude_remote::ClaudeRemoteHub;
@@ -4714,7 +4714,14 @@ pub async fn daemon_command_loop(
                         terminal_id,
                         cost_usd,
                         transcript_path,
+                        run,
                     } => {
+                        if let Some((path, run)) = transcript_path.as_ref().zip(run) {
+                            agent_usage.record_status_line(
+                                &terminal_id,
+                                ClaudeStatusLine { transcript_path: path.clone(), run },
+                            );
+                        }
                         if let Some(path) = transcript_path {
                             agent_usage.record_transcript(&terminal_id, path.into());
                         }
@@ -6291,6 +6298,7 @@ pub async fn daemon_command_loop(
                             startup_text: startup_dialog
                                 .and(screen.as_deref())
                                 .and_then(ApiClaudeStartupDialog::describe),
+                            status_line: agent_usage.status_line_of(&terminal_id),
                         };
                         if !probe_foreground && lookup.is_none() {
                             serialize_terminal_info(info)
@@ -8983,6 +8991,7 @@ mod tests {
                                 terminal_id: terminal.into(),
                                 cost_usd,
                                 transcript_path: Some("/x/c1.jsonl".into()),
+                                run: None,
                             }),
                             "AgentUsageReport",
                         )
@@ -9044,6 +9053,10 @@ mod tests {
                         terminal_id: "t1".into(),
                         cost_usd: None,
                         transcript_path: Some(transcript.into()),
+                        run: Some(okena_core::claude_remote::ApiClaudeRunInfo {
+                            context_window: Some(200_000),
+                            ..Default::default()
+                        }),
                     }),
                     "AgentUsageReport",
                 )
@@ -9067,6 +9080,9 @@ mod tests {
                 let session = info.session.expect("session from the transcript");
                 assert_eq!(session.session_id, "11111111-2222-3333-4444-555555555555");
                 assert_eq!(session.transcript_path.as_deref(), Some(transcript));
+                let said = info.status_line.expect("what the status line said");
+                assert_eq!(said.transcript_path, transcript);
+                assert_eq!(said.run.context_window, Some(200_000));
 
                 drop(bridge_tx);
                 handle.await.expect("loop task joins");
@@ -9407,6 +9423,7 @@ mod tests {
                         foreground_command: None,
                         shell_idle: false,
                         startup_dialog: Some(ApiClaudeStartupDialog::Channels),
+                        status_line: None,
                         startup_text: Some(
                             "WARNING: Loading development channels [1. I am using this for local development]"
                                 .to_string()

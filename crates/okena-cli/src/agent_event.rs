@@ -13,6 +13,7 @@
 //! and it carries whatever the user's own status line prints.
 
 use okena_core::agent_activity::AgentHookEvent;
+use okena_core::claude_remote::ApiClaudeRunInfo;
 use serde_json::Value;
 use std::io::{IsTerminal, Read};
 
@@ -354,8 +355,9 @@ fn reported_cost(terminal_id: &str, payload: &str) -> Option<Value> {
     }))
 }
 
-/// The usage report a status line input makes: the cost Claude has counted
-/// and the transcript it writes. `None` when the input holds neither.
+/// The usage report a status line input makes: the cost Claude has counted,
+/// the transcript it writes and what it runs with. `None` when the input holds
+/// neither of the first two.
 fn usage_report(terminal_id: &str, input: &Value) -> Option<Value> {
     let cost = input.pointer("/cost/total_cost_usd").and_then(Value::as_f64);
     let transcript = input.get("transcript_path").and_then(Value::as_str);
@@ -372,7 +374,28 @@ fn usage_report(terminal_id: &str, input: &Value) -> Option<Value> {
     if let Some(transcript) = transcript {
         report["transcript_path"] = transcript.into();
     }
+    let run = run_info(input);
+    if run != ApiClaudeRunInfo::default() {
+        report["run"] = serde_json::to_value(run).ok()?;
+    }
     Some(report)
+}
+
+/// The model, effort and context a status line input names. It does not hold
+/// the permission mode.
+fn run_info(input: &Value) -> ApiClaudeRunInfo {
+    let text = |at: &str| input.pointer(at).and_then(Value::as_str).map(str::to_string);
+    ApiClaudeRunInfo {
+        model: text("/model/id"),
+        effort: text("/effort/level"),
+        permission_mode: None,
+        context_tokens: input
+            .pointer("/context_window/current_usage")
+            .and_then(ApiClaudeRunInfo::context_tokens_of),
+        context_window: input
+            .pointer("/context_window/context_window_size")
+            .and_then(Value::as_u64),
+    }
 }
 
 /// Where the user's own status line could be set, the nearest first: the
@@ -834,6 +857,16 @@ mod tests {
             "model": { "id": "claude-opus-5-5", "display_name": "Opus" },
             "workspace": { "current_dir": "/w", "project_dir": "/w" },
             "cost": { "total_cost_usd": 1.2345, "total_duration_ms": 45000 },
+            "effort": { "level": "high" },
+            "context_window": {
+                "context_window_size": 200000,
+                "current_usage": {
+                    "input_tokens": 4,
+                    "output_tokens": 900,
+                    "cache_creation_input_tokens": 6,
+                    "cache_read_input_tokens": 49990,
+                },
+            },
         });
         assert_eq!(
             usage_report("t1", &input),
@@ -842,6 +875,12 @@ mod tests {
                 "terminal_id": "t1",
                 "cost_usd": 1.2345,
                 "transcript_path": "/home/u/.claude/projects/-w/c1.jsonl",
+                "run": {
+                    "model": "claude-opus-5-5",
+                    "effort": "high",
+                    "context_tokens": 50000,
+                    "context_window": 200000,
+                },
             }))
         );
         // The daemon reads it as the action it is.

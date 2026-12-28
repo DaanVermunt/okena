@@ -3046,6 +3046,9 @@ pub enum ActionRequest {
         cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transcript_path: Option<String>,
+        /// The model, effort and context it named. Absent from older CLIs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<crate::claude_remote::ApiClaudeRunInfo>,
     },
     /// Restart a session's agent and resume its conversation.
     ///

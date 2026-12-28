@@ -366,6 +366,23 @@ impl RemoteActionClient {
         send_json_request_blocking(client.post(url).json(body), &self.inner.token)
     }
 
+    /// Store `bytes` on the daemon's host (`POST /v1/files/upload`), as a file
+    /// with `extension`; see [`Self::get_json`].
+    pub fn upload_file(
+        &self,
+        extension: &str,
+        bytes: Vec<u8>,
+    ) -> Result<okena_core::api::ApiUploadResponse, JsonRequestError> {
+        let (client, url) = self.json_route(&["v1", "files", "upload"], &[])?;
+        let request = client
+            .post(url)
+            .timeout(UPLOAD_TIMEOUT)
+            .header("Content-Type", "application/octet-stream")
+            .header("x-okena-file-extension", extension)
+            .body(bytes);
+        send_json_request_blocking(request, &self.inner.token)
+    }
+
     /// The fast client and the URL of a route on this connection.
     fn json_route(
         &self,
@@ -718,7 +735,7 @@ pub async fn post_bytes_async<T: serde::de::DeserializeOwned>(
 #[cfg(feature = "client")]
 const FAST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(FAST_TIMEOUT_SECS);
 /// Long enough for tens of MiB over a phone's uplink.
-#[cfg(feature = "client")]
+#[cfg(any(feature = "client", feature = "blocking-http"))]
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[cfg(any(feature = "client", feature = "blocking-http"))]

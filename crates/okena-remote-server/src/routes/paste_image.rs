@@ -16,6 +16,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use okena_core::api::ApiUploadResponse;
+use okena_core::claude_remote::UPLOAD_FILE_PREFIX;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Max accepted image upload (20 MiB). Clipboard screenshots — especially
@@ -87,7 +88,7 @@ async fn materialize(
         ));
     }
 
-    let filename = format!("okena-remote-paste-{}.{}", next_token(), extension);
+    let filename = format!("{UPLOAD_FILE_PREFIX}{}.{}", next_token(), extension);
     let path = std::env::temp_dir().join(filename);
 
     if let Err(e) = tokio::fs::write(&path, body).await {

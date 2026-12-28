@@ -51,7 +51,57 @@ pub struct ClaudeTerminalInfo {
     /// [`ApiClaudeStartupDialog::describe`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_text: Option<String>,
+    /// What Claude's status line last said it runs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_line: Option<ClaudeStatusLine>,
 }
+
+/// A report of okena's status line, and the transcript it was about: the pane
+/// may run another session by now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeStatusLine {
+    pub transcript_path: String,
+    pub run: ApiClaudeRunInfo,
+}
+
+/// What a Claude session runs with, as far as Claude said.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiClaudeRunInfo {
+    /// The model's id, `claude-opus-5-6`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `low`, `medium`, `high`, `xhigh`, `max`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` or
+    /// `bypassPermissions`, as of the last prompt: Claude records a switch only
+    /// with the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// The tokens the last reply was given to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// How many fit. Only the status line says, so it is missing for a
+    /// `claude` okena did not launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+impl ApiClaudeRunInfo {
+    /// The tokens a reply was given to read, from the `usage` Claude hands out
+    /// in its transcript and its status line. `None` without any count.
+    pub fn context_tokens_of(usage: &serde_json::Value) -> Option<u64> {
+        ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+            .iter()
+            .filter_map(|key| usage.get(key)?.as_u64())
+            .reduce(u64::saturating_add)
+    }
+}
+
+/// How the daemon names an uploaded file (`POST /v1/files/upload`). A prompt
+/// attaches one by mentioning it, `@<path>`, which is how both the daemon and
+/// a client showing the conversation recognize it.
+pub const UPLOAD_FILE_PREFIX: &str = "okena-remote-paste-";
 
 /// A screen Claude Code shows at start that waits for a choice before the
 /// session connects.
@@ -390,6 +440,9 @@ pub struct ApiClaudeSession {
     /// Absent at a shell prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_command: Option<String>,
+    /// The model, effort, permission mode and context in use.
+    #[serde(default)]
+    pub run: ApiClaudeRunInfo,
 }
 
 /// A pull request Claude Code recorded in the session transcript (a `pr-link`

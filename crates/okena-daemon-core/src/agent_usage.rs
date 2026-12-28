@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use okena_core::agent_usage::AgentUsage;
+use okena_core::claude_remote::ClaudeStatusLine;
 use okena_core::shell::ShellType;
 use okena_hooks::{HookMonitor, HookRunner};
 use okena_workspace::settings::AppSettings;
@@ -618,6 +619,8 @@ pub(crate) fn with_cost(current: Option<&AgentUsage>, cost_usd: f64) -> Option<A
 pub struct AgentUsageTracker {
     /// Terminal id → the transcript its Claude said it writes.
     transcripts: Mutex<HashMap<String, PathBuf>>,
+    /// Terminal id → what its Claude last said it runs with.
+    status_lines: Mutex<HashMap<String, ClaudeStatusLine>>,
     /// Session id → what is being read for it.
     readings: Mutex<HashMap<String, Reading>>,
 }
@@ -628,6 +631,18 @@ impl AgentUsageTracker {
         self.transcripts
             .lock()
             .insert(terminal_id.to_string(), transcript);
+    }
+
+    /// Record what the Claude in `terminal_id` said it runs with.
+    pub(crate) fn record_status_line(&self, terminal_id: &str, status_line: ClaudeStatusLine) {
+        self.status_lines
+            .lock()
+            .insert(terminal_id.to_string(), status_line);
+    }
+
+    /// What the Claude in `terminal_id` last said it runs with.
+    pub(crate) fn status_line_of(&self, terminal_id: &str) -> Option<ClaudeStatusLine> {
+        self.status_lines.lock().get(terminal_id).cloned()
     }
 
     /// The transcript the status line last reported for a terminal.
@@ -668,6 +683,9 @@ impl AgentUsageTracker {
         });
         let live: Vec<&str> = targets.values().map(|t| t.terminal_id.as_str()).collect();
         self.transcripts
+            .lock()
+            .retain(|terminal, _| live.contains(&terminal.as_str()));
+        self.status_lines
             .lock()
             .retain(|terminal, _| live.contains(&terminal.as_str()));
         counts

@@ -1285,6 +1285,7 @@ mod tests {
             startup_dialog: None,
             startup_text: None,
             foreground_command: None,
+            run: Default::default(),
         }
     }
 
