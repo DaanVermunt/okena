@@ -24,12 +24,18 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Self {
+        // The clock alone is not enough: macOS counts in microseconds, and tests
+        // starting in the same one would share a daemon's folder.
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let nth = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock after the epoch")
             .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("okena-cli-e2e-{}-{unique}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "okena-cli-e2e-{}-{unique}-{nth}",
+            std::process::id()
+        ));
         for sub in ["cfg", "run", "home"] {
             std::fs::create_dir_all(root.join(sub)).expect("scratch directory");
         }
