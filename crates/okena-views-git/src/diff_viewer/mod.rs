@@ -259,7 +259,7 @@ impl DiffViewer {
 
         let review = ReviewStore::global(cx);
         cx.observe(&review, |this, _, cx| {
-            this.place_comments(cx);
+            this.show_comments(cx);
             cx.notify();
         })
         .detach();

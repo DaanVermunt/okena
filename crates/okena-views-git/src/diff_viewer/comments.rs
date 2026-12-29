@@ -396,9 +396,25 @@ impl DiffViewer {
             .or_else(|| self.expander_of_line(side, last))
     }
 
-    /// Work out under which rows the comments of the open file go. Comments
-    /// whose lines moved are updated in the store.
+    /// Work out under which rows the comments of the open file go, and store
+    /// where the lines of those that moved are now.
+    ///
+    /// Not for the observer of the store: another viewer can have other content
+    /// of the same file, and the two would move a comment back and forth forever.
     pub(super) fn place_comments(&mut self, cx: &mut App) {
+        let moved = self.show_comments(cx);
+        if !moved.is_empty() {
+            self.review.update(cx, |review, cx| {
+                for (id, first, last) in moved {
+                    review.move_comment(&self.review_project, id, first, last, cx);
+                }
+            });
+        }
+    }
+
+    /// [`Self::place_comments`] without storing: returns the comments whose
+    /// lines moved, with their first and last line now.
+    pub(super) fn show_comments(&mut self, cx: &App) -> Vec<(u64, usize, usize)> {
         let mut placed = PlacedComments::default();
         let mut moved = Vec::new();
         let path = self.current_path().unwrap_or_default().to_string();
@@ -450,14 +466,7 @@ impl DiffViewer {
                 self.wrapped_list.remeasure_items(row..row + 1);
             }
         }
-
-        if !moved.is_empty() {
-            self.review.update(cx, |review, cx| {
-                for (id, first, last) in moved {
-                    review.move_comment(&self.review_project, id, first, last, cx);
-                }
-            });
-        }
+        moved
     }
 
     /// Whether the comment being edited hides its stored version.
@@ -509,9 +518,16 @@ impl DiffViewer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::provider::RemoteGitProvider;
+    use super::super::types::{DiffDisplayFile, DisplayItem, ExpanderRow, FileStats};
+    use super::super::{CommitNavigation, DiffViewer};
     use super::{CommentLines, lines_of_rows, relocate, review_payload};
     use crate::review_store::{CommentSide, ReviewComment};
+    use gpui::{AppContext as _, TestAppContext};
+    use okena_core::types::DiffViewMode;
+    use okena_transport::remote_action::RemoteActionClient;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     fn lines(side: CommentSide, first: usize, last: usize) -> Option<CommentLines> {
         Some(CommentLines { side, first, last })
@@ -579,5 +595,93 @@ mod tests {
         let receipt = payload.review.unwrap();
         assert_eq!(receipt.comments, [7, 9]);
         assert_eq!(receipt.project, "project");
+    }
+
+    /// Two windows can hold other content of one file (one closed or detached
+    /// before an edit), so its comments are on other lines in each.
+    #[gpui::test]
+    fn viewers_with_other_content_do_not_fight_over_a_comment(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(okena_extensions::ExtensionSettingsStore::new(
+                |_, _| None,
+                |_, _, _| {},
+            ));
+        });
+        let open = |cx: &mut TestAppContext, content: &str| {
+            let config = serde_json::json!({"id": "c", "name": "x", "host": "127.0.0.1", "port": 1});
+            let client = RemoteActionClient::new(
+                serde_json::from_value(config).unwrap(),
+                String::new(),
+            );
+            let provider = RemoteGitProvider::new(client, "project".into(), "/repo".into());
+            let content = content.to_string();
+            cx.new(|cx| {
+                let mut viewer = DiffViewer::new(
+                    Arc::new(provider),
+                    None,
+                    None,
+                    CommitNavigation::default(),
+                    false,
+                    cx,
+                );
+                viewer.view_mode = DiffViewMode::Unified;
+                viewer.file_stats = vec![FileStats {
+                    path: "a.rs".into(),
+                    added: 1,
+                    removed: 0,
+                    is_binary: false,
+                    is_new: false,
+                    is_deleted: false,
+                }];
+                let all = (1, content.lines().count());
+                viewer.current_file = Some(DiffDisplayFile {
+                    items: vec![DisplayItem::Expander(ExpanderRow {
+                        old_range: all,
+                        new_range: all,
+                    })],
+                    old_highlighted: Default::default(),
+                    new_highlighted: Default::default(),
+                    old_line_count: all.1,
+                    new_line_count: all.1,
+                });
+                viewer.current_file_new_content = Some(content);
+                viewer
+            })
+        };
+        let before = open(cx, "a\nb\n");
+        let after = open(cx, "new\na\nb\n");
+        let (review, project, scope) = before.read_with(cx, |viewer, _| {
+            (
+                viewer.review.clone(),
+                viewer.review_project.clone(),
+                viewer.review_scope(),
+            )
+        });
+        let id = review.update(cx, |review, cx| {
+            let comment = ReviewComment {
+                id: 0,
+                scope: scope.clone(),
+                path: "a.rs".into(),
+                side: CommentSide::New,
+                first: 1,
+                last: 1,
+                code: "a".into(),
+                body: "Why?".into(),
+            };
+            review.add_comment(&project, comment, cx)
+        });
+        let stored = |cx: &mut TestAppContext| {
+            review.read_with(cx, |review, _| review.comments(&project, &scope)[0].first)
+        };
+        assert_eq!(stored(cx), 1, "hearing of a comment does not move it");
+        after.update(cx, |viewer, cx| viewer.place_comments(cx));
+        assert_eq!(stored(cx), 2, "loading content does");
+        // Each shows it where its own content has it.
+        for (viewer, first) in [(&before, 1), (&after, 2)] {
+            viewer.read_with(cx, |viewer, _| {
+                let placed = &viewer.placed_comments.rows[&0][0];
+                assert_eq!((placed.comment.id, placed.comment.first), (id, first));
+            });
+        }
     }
 }
