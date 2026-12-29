@@ -9,6 +9,7 @@ mod controls;
 mod footer;
 mod header;
 mod render_agent_list;
+mod render_agent_menu;
 mod render_ai_accounts;
 mod render_ai_proxy;
 mod render_ai_sharing;

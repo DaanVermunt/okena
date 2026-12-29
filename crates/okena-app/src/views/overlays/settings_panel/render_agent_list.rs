@@ -1,5 +1,5 @@
 //! Settings → Agent List: the view the sidebar's Agents list starts in and
-//! what its cards show. With a project picked, what that project does
+//! what its cards show, and their menu (`render_agent_menu`). With a project picked, what that project does
 //! differently.
 
 use crate::settings::{settings, settings_entity};
@@ -57,6 +57,10 @@ impl SettingsPanel {
             .child(self.render_card_parts(&AgentCardPart::FIELDS, &current, cx))
             .child(section_header("Quick Actions on a Card", &t, cx))
             .child(self.render_card_parts(&AgentCardPart::ACTIONS, &current, cx))
+            // One menu for every agent, so not among a project's own choices.
+            .when(self.selected_project_id.is_none(), |d| {
+                d.child(self.render_agent_menu_items(&current.menu, cx))
+            })
     }
 
     fn render_default_view_row(

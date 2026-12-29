@@ -23,7 +23,7 @@ use crate::agent_card::{AgentTier, CardEmphasis, CardState, card_state};
 use okena_workspace::state::agent_groups;
 use crate::drag::{AgentDrag, AgentDragView, AgentProjectDrag};
 use crate::item_widgets::sidebar_rename_input;
-use okena_workspace::settings::AgentCardPart;
+use okena_workspace::settings::{AgentCardPart, AgentMenuItem};
 use okena_workspace::state::{AgentProjectSort, AgentSortMode};
 use okena_core::pr_stage::{PrProgress, PrStage};
 use okena_core::api::ActionRequest;
@@ -593,32 +593,37 @@ impl Sidebar {
         )
     }
 
-    /// One agent as a two-line row: a mark for what it is doing, its name, a
-    /// server icon when it runs on another machine, and how long ago it was
-    /// active; then its ticket or kind, its OpenSpec change, its state and
-    /// what it last said. Repositories, memory and tokens are on hover.
-    ///
-    /// An agent that wants you gets a coloured mark, state and a faint wash,
-    /// so a list of ten reads as "these two".
+    /// Whether the card's primary badge is already the coding agent itself
+    /// (free-form custom session with no ticket shown), so Line 2 should not
+    /// repeat it.
+    fn badge_is_coding_agent(
+        row: &SessionRow,
+        shows: &impl Fn(AgentCardPart) -> bool,
+    ) -> bool {
+        !(row.orchestrator && shows(AgentCardPart::Role))
+            && (row.tickets.is_empty() || !shows(AgentCardPart::Ticket))
+            && row.role == AgentRole::Custom
+            && row.agent.is_some()
+            && shows(AgentCardPart::Agent)
+    }
+
+    /// Whether the settings turn every field off: the agent is one line, and
+    /// only its mark and wash say what state it is in.
+    fn is_bare(shows: &impl Fn(AgentCardPart) -> bool) -> bool {
+        !AgentCardPart::FIELDS.into_iter().any(shows)
+    }
+
     /// The card's badge: its ticket's key when it works on one, its kind
     /// otherwise. More tickets add a "+N" whose tooltip lists them all; the
     /// key alone shows the ticket's title on hover.
-    /// Whether the card's primary badge is already the coding agent itself
-    /// (free-form custom session with no ticket), so Line 2 should not repeat it.
-    fn badge_is_coding_agent(row: &SessionRow) -> bool {
-        !row.orchestrator
-            && row.tickets.is_empty()
-            && row.role == AgentRole::Custom
-            && row.agent.is_some()
-    }
-
+    /// `None` when the settings leave nothing to say.
     fn render_agent_badge(
         &self,
         row: &SessionRow,
         kind_color: u32,
         shows: &impl Fn(AgentCardPart) -> bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let t = theme(cx);
         // Plain monospaced text in the kind's colour, like a run's number:
         // the row's second line is read, not scanned for pills.
@@ -630,24 +635,26 @@ impl Sidebar {
                 .text_color(rgb(kind_color))
                 .child(text)
         };
-        if row.orchestrator {
-            return div()
-                .flex_shrink_0()
-                .text_size(ui_text_ms(cx))
-                .font_family("monospace")
-                .text_color(rgb(t.term_magenta))
-                .child("orchestrator")
-                .into_any_element();
+        if row.orchestrator && shows(AgentCardPart::Role) {
+            return Some(
+                div()
+                    .flex_shrink_0()
+                    .text_size(ui_text_ms(cx))
+                    .font_family("monospace")
+                    .text_color(rgb(t.term_magenta))
+                    .child("orchestrator")
+                    .into_any_element(),
+            );
         }
         let ticket = row.tickets.first().filter(|_| shows(AgentCardPart::Ticket));
         let Some((key, _)) = ticket else {
-            if row.role == AgentRole::Custom
-                && shows(AgentCardPart::Agent)
+            if Self::badge_is_coding_agent(row, shows)
                 && let Some(agent) = row.agent.as_deref()
             {
-                return render_coding_agent_chip(agent, kind_color, cx);
+                return Some(render_coding_agent_chip(agent, kind_color, cx));
             }
-            return chip(row.role.badge().to_string()).into_any_element();
+            return shows(AgentCardPart::Role)
+                .then(|| chip(row.role.badge().to_string()).into_any_element());
         };
         let tip: SharedString = row
             .tickets
@@ -663,30 +670,32 @@ impl Sidebar {
             .join("\n")
             .into();
         let more = row.tickets.len() - 1;
-        h_flex()
-            .id(SharedString::from(format!("agent-tickets-{}", row.info.id)))
-            .debug_selector(|| format!("agent-tickets-{}", row.info.id))
-            .flex_shrink_0()
-            .gap(px(3.0))
-            .items_center()
-            .child(chip(key.clone()))
-            .when(more > 0, |d| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(4.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(okena_ui::theme::with_alpha(kind_color, 0.4))
-                        .text_size(ui_text_ms(cx))
-                        .text_color(rgb(t.text_secondary))
-                        .child(format!("+{more}")),
-                )
-            })
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-            })
-            .into_any_element()
+        Some(
+            h_flex()
+                .id(SharedString::from(format!("agent-tickets-{}", row.info.id)))
+                .debug_selector(|| format!("agent-tickets-{}", row.info.id))
+                .flex_shrink_0()
+                .gap(px(3.0))
+                .items_center()
+                .child(chip(key.clone()))
+                .when(more > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(okena_ui::theme::with_alpha(kind_color, 0.4))
+                            .text_size(ui_text_ms(cx))
+                            .text_color(rgb(t.text_secondary))
+                            .child(format!("+{more}")),
+                    )
+                })
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .into_any_element(),
+        )
     }
 
     /// What `row`'s card shows, by the settings of the project it is listed
@@ -732,7 +741,7 @@ impl Sidebar {
                 "icons/clock.svg",
                 "Snooze 1 hour",
                 move |this, cx| {
-                    this.snooze_agent(&id, Some(super::snoozed_section::SNOOZE_CHOICES[0].1), cx)
+                    this.snooze_agent(&id, Some(super::snoozed_section::SNOOZE_DEFAULT_MS), cx)
                 },
                 cx,
             ));
@@ -934,6 +943,7 @@ impl Sidebar {
         let attention = row.card.wants_attention();
         let focused = row.focused;
         let shows = self.card_shows(row, cx);
+        let says_state = shows(AgentCardPart::Status) || (attention && !Self::is_bare(&shows));
         let key = row
             .tickets
             .first()
@@ -1022,7 +1032,7 @@ impl Sidebar {
                     .flatten(),
             )
             .children(self.render_quick_actions(row, &shows, cx))
-            .children((attention || shows(AgentCardPart::Status)).then(|| {
+            .children(says_state.then(|| {
                 div()
                     .flex_shrink_0()
                     .px(px(4.0))
@@ -1180,6 +1190,100 @@ impl Sidebar {
             .into_any_element()
     }
 
+    /// A card's second line: ticket or kind, coding agent, pull requests,
+    /// change, state, and what it said. Empty when the settings leave nothing
+    /// of it, and the card is one line.
+    fn render_card_details(
+        &self,
+        row: &SessionRow,
+        body: Option<String>,
+        shows: &impl Fn(AgentCardPart) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = theme(cx);
+        let attention = row.card.wants_attention();
+        let mut out: Vec<AnyElement> = Vec::new();
+        // A dot goes between two parts, never before the first.
+        let dot = |out: &mut Vec<AnyElement>| {
+            if !out.is_empty() {
+                out.push(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(t.text_muted))
+                        .child("·")
+                        .into_any_element(),
+                );
+            }
+        };
+        out.extend(self.render_agent_badge(row, role_color(row.role, &t), shows, cx));
+        if shows(AgentCardPart::Agent)
+            && !Self::badge_is_coding_agent(row, shows)
+            && let Some(agent) = row.agent.as_deref()
+        {
+            dot(&mut out);
+            out.push(render_coding_agent_chip(agent, t.text_muted, cx));
+        }
+        if shows(AgentCardPart::PullRequest)
+            && let Some(chip) = self.render_pr_chip(row, cx)
+        {
+            dot(&mut out);
+            out.push(chip);
+        }
+        if shows(AgentCardPart::Role)
+            && let Some(change) = &row.spec
+        {
+            out.push(
+                div()
+                    .flex_shrink_1()
+                    .min_w(px(30.0))
+                    .max_w(px(110.0))
+                    .truncate()
+                    .font_family("monospace")
+                    .text_color(rgb(t.term_cyan))
+                    .child(change.clone())
+                    .into_any_element(),
+            );
+        }
+        if shows(AgentCardPart::Status) || (attention && !Self::is_bare(shows)) {
+            dot(&mut out);
+            out.push(
+                div()
+                    .flex_shrink_0()
+                    .when(attention, |d| d.font_weight(FontWeight::MEDIUM))
+                    .text_color(rgb(if attention {
+                        Self::card_color(row.card, &t)
+                    } else {
+                        t.text_muted
+                    }))
+                    .child(row.card.label())
+                    .into_any_element(),
+            );
+        }
+        if shows(AgentCardPart::Status)
+            && let Some(text) = body
+        {
+            dot(&mut out);
+            out.push(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(t.text_secondary))
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// One agent as a two-line row: a mark for what it is doing, its name, a
+    /// server icon when it runs on another machine, and how long ago it was
+    /// active; then its ticket or kind, its OpenSpec change, its state and
+    /// what it last said. Repositories, memory and tokens are on hover.
+    ///
+    /// An agent that wants you gets a coloured mark, state and a faint wash,
+    /// so a list of ten reads as "these two".
+    /// With nothing for its second line it is one line.
     pub(super) fn render_agent_card(
         &self,
         row: &SessionRow,
@@ -1191,8 +1295,6 @@ impl Sidebar {
         let id = row.info.id.clone();
         let renaming = is_renaming(&self.project_rename, &id);
         let name = row.info.name.clone();
-        let role = row.role;
-        let kind_color = role_color(role, &t);
         let state_color = Self::card_color(row.card, &t);
         let attention = row.card.wants_attention();
         let focused = row.focused;
@@ -1272,6 +1374,9 @@ impl Sidebar {
                 lines.push(text.clone());
             }
             let mut facts: Vec<String> = Vec::new();
+            if Self::is_bare(&shows) {
+                facts.push(row.card.label().to_string());
+            }
             if let Some(agent) = &row.agent {
                 facts.push(okena_core::agents::display_name(agent));
             }
@@ -1292,12 +1397,7 @@ impl Sidebar {
             }
             lines.join("\n").into()
         };
-        let dot = || {
-            div()
-                .flex_shrink_0()
-                .text_color(rgb(t.text_muted))
-                .child("·")
-        };
+        let details = self.render_card_details(row, body, &shows, cx);
         h_flex()
             .id(SharedString::from(format!("agent-session-{id}")))
             .relative()
@@ -1374,80 +1474,19 @@ impl Sidebar {
                                     .child(ago)
                             })),
                     )
-                    // Line 2: ticket or kind, coding agent, change, state, and what it said.
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(ui_text_ms(cx))
-                            .child(self.render_agent_badge(row, kind_color, &shows, cx))
-                            .children(
-                                (!Self::badge_is_coding_agent(row) && shows(AgentCardPart::Agent))
-                                    .then_some(row.agent.as_deref())
-                                    .flatten()
-                                    .map(|agent| {
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(dot())
-                                            .child(render_coding_agent_chip(agent, t.text_muted, cx))
-                                    }),
-                            )
-                            .children(shows(AgentCardPart::PullRequest).then(|| {
-                                self.render_pr_chip(row, cx)
-                            }).flatten().map(|chip| {
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(dot())
-                                    .child(chip)
-                            }))
-                            .children(row.spec.as_ref().map(|change| {
-                                div()
-                                    .flex_shrink_1()
-                                    .min_w(px(30.0))
-                                    .max_w(px(110.0))
-                                    .truncate()
-                                    .font_family("monospace")
-                                    .text_color(rgb(t.term_cyan))
-                                    .child(change.clone())
-                            }))
-                            .children((attention || shows(AgentCardPart::Status)).then(|| {
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap(px(5.0))
-                                    .child(dot())
-                                    .child(
-                                        div()
-                                            .when(attention, |d| d.font_weight(FontWeight::MEDIUM))
-                                            .text_color(rgb(if attention {
-                                                state_color
-                                            } else {
-                                                t.text_muted
-                                            }))
-                                            .child(row.card.label()),
-                                    )
-                            }))
-                            .children(body.clone().filter(|_| shows(AgentCardPart::Status)).map(|text| {
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(5.0))
-                                    .child(dot())
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(rgb(t.text_secondary))
-                                            .child(text),
-                                    )
-                            })),
-                    ),
+                    // Line 2, unless there is nothing to put on it.
+                    .when(!details.is_empty(), |d| {
+                        d.child(
+                            h_flex()
+                                .debug_selector(|| format!("agent-details-{}", row.info.id))
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(ui_text_ms(cx))
+                                .children(details),
+                        )
+                    }),
             )
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
@@ -2799,8 +2838,9 @@ impl Sidebar {
             .collect()
     }
 
-    /// The menu a right-click on an agent opens: pin it or unpin it, and
-    /// rename it.
+    /// The menu a right-click on an agent opens. Each item that applies to the
+    /// agent is built below; which of them show, and in which order, is chosen
+    /// in Settings → Agent List.
     pub(super) fn render_agent_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let Some((id, at)) = self.agent_menu.clone() else {
@@ -2831,12 +2871,7 @@ impl Sidebar {
                 None => Vec::new(),
             }
         };
-        let mut panel = okena_ui::menu::context_menu_panel("agent-menu", &t)
-            .min_w(px(180.0))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.agent_menu = None;
-                cx.notify();
-            }));
+        let mut items: Vec<(AgentMenuItem, AnyElement)> = Vec::new();
         // Only a live, top-level agent has a place of its own to pin: a
         // sub-agent goes where its parent goes, and a closed one is history.
         if let Some(placed) = placed.filter(|agent| agent.depth == 0) {
@@ -2844,15 +2879,26 @@ impl Sidebar {
             // places like any other.
             if let Some(among) = self.arranged_among(&id, cx) {
                 let first = among.first().cloned();
-                for (item, icon, label, to_top) in [
-                    ("agent-menu-to-top", "icons/chevron-up.svg", "Move to top", true),
-                    ("agent-menu-to-bottom", "icons/chevron-down.svg", "Move to bottom", false),
+                for (item, selector, icon, label) in [
+                    (
+                        AgentMenuItem::MoveToTop,
+                        "agent-menu-to-top",
+                        "icons/chevron-up.svg",
+                        "Move to top",
+                    ),
+                    (
+                        AgentMenuItem::MoveToBottom,
+                        "agent-menu-to-bottom",
+                        "icons/chevron-down.svg",
+                        "Move to bottom",
+                    ),
                 ] {
                     let id = id.clone();
-                    let before = first.clone().filter(|_| to_top);
-                    panel = panel.child(
-                        okena_ui::menu::menu_item(item, icon, label, &t)
-                            .debug_selector(move || item.to_string())
+                    let before = first.clone().filter(|_| item == AgentMenuItem::MoveToTop);
+                    items.push((
+                        item,
+                        okena_ui::menu::menu_item(selector, icon, label, &t)
+                            .debug_selector(move || selector.to_string())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _window, cx| {
@@ -2860,8 +2906,9 @@ impl Sidebar {
                                     this.arrange_agent(&id, before.as_deref(), cx);
                                     cx.notify();
                                 }),
-                            ),
-                    );
+                            )
+                            .into_any_element(),
+                    ));
                 }
             } else {
                 let for_pin = id.clone();
@@ -2870,7 +2917,8 @@ impl Sidebar {
                 } else {
                     ("Pin to top", AgentDrop::EndOfPinned)
                 };
-                panel = panel.child(
+                items.push((
+                    AgentMenuItem::Pin,
                     okena_ui::menu::menu_item("agent-menu-pin", "icons/bookmark.svg", label, &t)
                         .debug_selector(|| "agent-menu-pin".to_string())
                         .on_mouse_down(
@@ -2880,19 +2928,33 @@ impl Sidebar {
                                 this.drop_agent(&for_pin, drop.clone(), cx);
                                 cx.notify();
                             }),
-                        ),
-                );
+                        )
+                        .into_any_element(),
+                ));
             }
         }
         // In this window's Agents overview or not: the overview shows only
         // the agents added to it.
-        let in_view = self.workspace.read(cx).data().agent_in_view(self.window_id, &id);
+        let in_view = self
+            .workspace
+            .read(cx)
+            .data()
+            .agent_in_view(self.window_id, &id);
         let for_view = id.clone();
-        panel = panel.child(
+        items.push((
+            AgentMenuItem::View,
             okena_ui::menu::menu_item(
                 "agent-menu-view",
-                if in_view { "icons/eye-off.svg" } else { "icons/eye.svg" },
-                if in_view { "Remove from Agents view" } else { "Add to Agents view" },
+                if in_view {
+                    "icons/eye-off.svg"
+                } else {
+                    "icons/eye.svg"
+                },
+                if in_view {
+                    "Remove from Agents view"
+                } else {
+                    "Add to Agents view"
+                },
                 &t,
             )
             .debug_selector(|| "agent-menu-view".to_string())
@@ -2902,8 +2964,9 @@ impl Sidebar {
                     this.agent_menu = None;
                     this.set_agents_in_view(std::slice::from_ref(&for_view), !in_view, cx);
                 }),
-            ),
-        );
+            )
+            .into_any_element(),
+        ));
         // Out of "Needs you" without answering it, until the agent does
         // something new: only for one asking something.
         let asks = {
@@ -2919,7 +2982,8 @@ impl Sidebar {
         };
         if asks {
             let for_settle = id.clone();
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::Settle,
                 okena_ui::menu::menu_item("agent-menu-settle", "icons/check.svg", "Settle", &t)
                     .debug_selector(|| "agent-menu-settle".to_string())
                     .on_mouse_down(
@@ -2928,8 +2992,9 @@ impl Sidebar {
                             this.agent_menu = None;
                             this.settle_agent(&for_settle, cx);
                         }),
-                    ),
-            );
+                    )
+                    .into_any_element(),
+            ));
         }
         // Out of the way for a while, or back now.
         let snoozed = self
@@ -2939,7 +3004,8 @@ impl Sidebar {
             .is_some_and(|p| p.is_snoozed(okena_ui::ago::now_millis()));
         if snoozed {
             let for_wake = id.clone();
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::Wake,
                 okena_ui::menu::menu_item("agent-menu-wake", "icons/play.svg", "Wake now", &t)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2947,12 +3013,14 @@ impl Sidebar {
                             this.agent_menu = None;
                             this.snooze_agent(&for_wake, None, cx);
                         }),
-                    ),
-            );
+                    )
+                    .into_any_element(),
+            ));
         } else {
-            for (label, ms) in super::snoozed_section::SNOOZE_CHOICES {
+            for (item, label, ms) in super::snoozed_section::SNOOZE_CHOICES {
                 let for_snooze = id.clone();
-                panel = panel.child(
+                items.push((
+                    item,
                     okena_ui::menu::menu_item(
                         SharedString::from(format!("agent-menu-snooze-{ms}")),
                         "icons/clock.svg",
@@ -2965,8 +3033,9 @@ impl Sidebar {
                             this.agent_menu = None;
                             this.snooze_agent(&for_snooze, Some(ms), cx);
                         }),
-                    ),
-                );
+                    )
+                    .into_any_element(),
+                ));
             }
         }
         // The orchestrator role, given or taken away. The machine's own
@@ -2981,7 +3050,8 @@ impl Sidebar {
             .map(|p| p.is_orchestrator());
         if let Some(leads) = leads {
             let for_role = id.clone();
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::Orchestrator,
                 okena_ui::menu::menu_item(
                     "agent-menu-orchestrator",
                     "icons/network.svg",
@@ -3007,19 +3077,21 @@ impl Sidebar {
                         );
                         cx.notify();
                     }),
-                ),
-            );
+                )
+                .into_any_element(),
+            ));
         }
         // Another agent on the same work, grouped with this one.
         let start_label = {
             let workspace = self.workspace.read(cx);
-            workspace.project(&id).map(|p| {
-                agent_groups::start_label(p.spec_key().is_some(), p.task_ref.is_some())
-            })
+            workspace
+                .project(&id)
+                .map(|p| agent_groups::start_label(p.spec_key().is_some(), p.task_ref.is_some()))
         };
         if let Some(label) = start_label {
             let for_start = id.clone();
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::NewAgent,
                 okena_ui::menu::menu_item("agent-menu-start-in-group", "icons/plus.svg", label, &t)
                     .debug_selector(|| "agent-menu-start-in-group".to_string())
                     .on_mouse_down(
@@ -3037,8 +3109,9 @@ impl Sidebar {
                             );
                             cx.notify();
                         }),
-                    ),
-            );
+                    )
+                    .into_any_element(),
+            ));
         }
         // A free-form agent can be kept as a resident; one on a task or a
         // document ends with it.
@@ -3057,7 +3130,8 @@ impl Sidebar {
                 project_id: id.clone(),
                 name: name.clone(),
             };
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::Resident,
                 okena_ui::menu::menu_item(
                     "agent-menu-resident",
                     "icons/bot.svg",
@@ -3072,11 +3146,13 @@ impl Sidebar {
                         this.request_resident_form(connection_id.clone(), form.clone(), cx);
                         cx.notify();
                     }),
-                ),
-            );
+                )
+                .into_any_element(),
+            ));
         }
         let rename_id = id.clone();
-        panel = panel.child(
+        items.push((
+            AgentMenuItem::Rename,
             okena_ui::menu::menu_item("agent-menu-rename", "icons/edit.svg", "Rename", &t)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3084,14 +3160,16 @@ impl Sidebar {
                         this.agent_menu = None;
                         this.start_project_rename(rename_id.clone(), name.clone(), window, cx);
                     }),
-                ),
-        );
+                )
+                .into_any_element(),
+        ));
+        let mut space_rows: Vec<AnyElement> = Vec::new();
         if !destinations.is_empty() {
-            panel = panel.child(okena_ui::menu::menu_section("Move to space", &t));
+            space_rows.push(okena_ui::menu::menu_section("Move to space", &t).into_any_element());
         }
         for (space_id, space_name) in destinations {
             let project_id = id.clone();
-            panel = panel.child(
+            space_rows.push(
                 okena_ui::menu::menu_item(
                     SharedString::from(format!("agent-menu-move-{space_id}")),
                     "icons/folder.svg",
@@ -3109,10 +3187,48 @@ impl Sidebar {
                         this.move_agent_to_space(project_id.clone(), space_id.clone(), cx);
                         cx.notify();
                     }),
-                ),
+                )
+                .into_any_element(),
             );
         }
-        panel = panel.child(
+        if !space_rows.is_empty() {
+            items.push((
+                AgentMenuItem::Space,
+                v_flex().children(space_rows).into_any_element(),
+            ));
+        }
+        // Stopped and moved to the closed agents, as Close on its session panel
+        // does. No confirmation: nothing is lost, and it can be resumed there.
+        let live = self
+            .workspace
+            .read(cx)
+            .project(&id)
+            .is_some_and(|p| !p.is_closed());
+        if live {
+            let for_archive = id.clone();
+            items.push((
+                AgentMenuItem::Archive,
+                okena_ui::menu::menu_item("agent-menu-archive", "icons/history.svg", "Archive", &t)
+                    .debug_selector(|| "agent-menu-archive".to_string())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            this.agent_menu = None;
+                            this.dispatch_action_for_project(
+                                &for_archive,
+                                ActionRequest::AgentClose {
+                                    project_id: for_archive.clone(),
+                                },
+                                cx,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            ));
+        }
+        items.push((
+            AgentMenuItem::Delete,
             okena_ui::menu::menu_item("agent-menu-delete", "icons/trash.svg", "Delete…", &t)
                 .debug_selector(|| "agent-menu-delete".to_string())
                 .on_mouse_down(
@@ -3122,8 +3238,46 @@ impl Sidebar {
                         this.request_session_delete(&id, true, cx);
                         cx.notify();
                     }),
-                ),
-        );
+                )
+                .into_any_element(),
+        ));
+        let chosen = self.sidebar_settings(cx).agent_list.menu;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut after_spaces = false;
+        for item in chosen
+            .arranged()
+            .into_iter()
+            .filter(|item| chosen.shows(*item))
+        {
+            let Some(at) = items.iter().position(|(kind, _)| *kind == item) else {
+                continue;
+            };
+            // What follows the spaces is not one of them.
+            if after_spaces {
+                rows.push(okena_ui::menu::menu_separator(&t).into_any_element());
+            }
+            after_spaces = item == AgentMenuItem::Space;
+            rows.push(items.swap_remove(at).1);
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .debug_selector(|| "agent-menu-empty".to_string())
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_muted))
+                    .child("Nothing to show. Choose items in Settings → Agent List.")
+                    .into_any_element(),
+            );
+        }
+        let panel = okena_ui::menu::context_menu_panel("agent-menu", &t)
+            .min_w(px(180.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.agent_menu = None;
+                cx.notify();
+            }))
+            .children(rows);
         // Deferred so it paints over the cards it was opened from, which come
         // later in the sidebar than this does.
         deferred(anchored().position(at).snap_to_window().child(panel))

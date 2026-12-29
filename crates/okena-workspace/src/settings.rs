@@ -18,6 +18,7 @@ use okena_transport::client::RemoteConnectionConfig;
 pub use crate::agent_list_settings::{
     AgentCardPart, AgentCardParts, AgentListDefaultView, AgentListOverride, AgentListSettings,
 };
+pub use crate::agent_menu_settings::{AgentMenuItem, AgentMenuSettings};
 
 use anyhow::Result;
 use fs2::FileExt;

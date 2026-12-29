@@ -1390,6 +1390,46 @@ fn an_agents_menu_asks_the_window_to_delete_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn archiving_from_the_menu_closes_the_agent(cx: &mut TestAppContext) {
+    let (_sidebar, actions, vcx) = draw(cx, agents_data(), SidebarList::Agents);
+    right_click(vcx, "agent-card-u1");
+    press(vcx, "agent-menu-archive");
+    assert!(vcx.debug_bounds("agent-menu-archive").is_none(), "the menu closed");
+    assert!(matches!(
+        actions.borrow().as_slice(),
+        [ActionRequest::AgentClose { project_id }] if project_id == "u1"
+    ));
+}
+
+#[gpui::test]
+fn the_menu_has_the_items_chosen_in_the_order_chosen(cx: &mut TestAppContext) {
+    use okena_workspace::settings::{AgentListSettings, AgentMenuItem};
+    let mut settings = AgentListSettings::default();
+    settings.menu.move_to(AgentMenuItem::Delete, AgentMenuItem::MoveToTop);
+    settings.menu.move_to(AgentMenuItem::Archive, AgentMenuItem::MoveToTop);
+    settings.menu.set_shown(AgentMenuItem::Pin, false);
+    let (_sidebar, _actions, vcx) = draw_with_list_settings(cx, agents_data(), settings);
+    right_click(vcx, "agent-card-u1");
+    assert!(vcx.debug_bounds("agent-menu-pin").is_none(), "turned off");
+    let delete = center(vcx, "agent-menu-delete").y;
+    let archive = center(vcx, "agent-menu-archive").y;
+    let view = center(vcx, "agent-menu-view").y;
+    assert!(delete < archive && archive < view);
+}
+
+#[gpui::test]
+fn a_menu_with_every_item_off_says_where_to_choose(cx: &mut TestAppContext) {
+    use okena_workspace::settings::{AgentListSettings, AgentMenuItem};
+    let mut settings = AgentListSettings::default();
+    for item in AgentMenuItem::ALL {
+        settings.menu.set_shown(item, false);
+    }
+    let (_sidebar, _actions, vcx) = draw_with_list_settings(cx, agents_data(), settings);
+    right_click(vcx, "agent-card-u1");
+    assert!(vcx.debug_bounds("agent-menu-empty").is_some());
+}
+
+#[gpui::test]
 fn only_a_merged_session_alone_on_its_task_deletes_in_one_click(cx: &mut TestAppContext) {
     let mut data = agents_data();
     for session in [
@@ -1471,6 +1511,88 @@ fn a_project_shows_its_cards_its_own_way(cx: &mut TestAppContext) {
         actions.borrow().as_slice(),
         [ActionRequest::AgentSnooze { project_id, until: Some(_) }] if project_id == "web-job"
     ));
+}
+
+struct NoTransport;
+
+impl okena_terminal::terminal::TerminalTransport for NoTransport {
+    fn send_input(&self, _: &str, _: &[u8]) {}
+    fn resize(&self, _: &str, _: u16, _: u16) {}
+    fn uses_mouse_backend(&self) -> bool {
+        false
+    }
+}
+
+#[gpui::test]
+fn a_card_with_nothing_for_its_second_line_is_one_line(cx: &mut TestAppContext) {
+    use okena_workspace::settings::{AgentCardPart, AgentListSettings};
+    let mut data = agents_data();
+    let mut asks = agent("asks", false);
+    asks.agent = Some(
+        serde_json::from_value(serde_json::json!({
+            "loop": { "goal": "merged", "phase": "failed", "question": "which one?" },
+        }))
+        .unwrap(),
+    );
+    asks.layout = Some(
+        serde_json::from_value(serde_json::json!({ "type": "terminal", "terminal_id": "t" }))
+            .unwrap(),
+    );
+    for session in [asks, with_pr("open", "T-2", "Open")] {
+        data.project_order.push(session.id.clone());
+        data.projects.push(session);
+    }
+    let (sidebar, _actions, vcx) =
+        draw_with_list_settings(cx, data, AgentListSettings::default());
+    // Only a running agent asks for you.
+    vcx.update(|_, cx| {
+        let terminal = okena_terminal::terminal::Terminal::new(
+            "t".to_string(),
+            Default::default(),
+            std::sync::Arc::new(NoTransport),
+            String::new(),
+        );
+        let terminals = sidebar.read(cx).terminals.clone();
+        terminals.lock().insert("t".to_string(), std::sync::Arc::new(terminal));
+        sidebar.update(cx, |_, cx| cx.notify());
+    });
+    vcx.run_until_parked();
+    let row = |vcx: &mut VisualTestContext, id: &str| {
+        let card: &'static str = Box::leak(format!("agent-card-{id}").into_boxed_str());
+        let line: &'static str = Box::leak(format!("agent-details-{id}").into_boxed_str());
+        let height = vcx.debug_bounds(card).expect(card).size.height;
+        (height, vcx.debug_bounds(line).is_some())
+    };
+    let show_only = |vcx: &mut VisualTestContext, shown: &[AgentCardPart]| {
+        let mut settings = AgentListSettings::default();
+        for part in AgentCardPart::FIELDS {
+            settings.card.set(part, Some(shown.contains(&part)));
+        }
+        vcx.update(|_, cx| {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_get_settings(Box::new(move |_| super::SidebarSettings {
+                    agent_list: settings.clone(),
+                    ..Default::default()
+                }));
+                cx.notify();
+            })
+        });
+        vcx.run_until_parked();
+    };
+    let (two_lines, has_details) = row(vcx, "u1");
+    assert!(has_details);
+
+    show_only(vcx, &[AgentCardPart::PullRequest]);
+    assert!(row(vcx, "open").1, "it has a pull request to show");
+    assert!(row(vcx, "asks").1, "one that needs you says so");
+    assert!(!row(vcx, "u1").1, "nothing to show");
+
+    show_only(vcx, &[]);
+    for id in ["u1", "open", "asks"] {
+        let (height, has_details) = row(vcx, id);
+        assert!(!has_details, "{id}");
+        assert!(height < two_lines, "{id} is one line");
+    }
 }
 
 #[gpui::test]

@@ -12,17 +12,18 @@ use gpui_component::{h_flex, v_flex};
 use okena_core::api::ActionRequest;
 use okena_ui::theme::theme;
 use okena_ui::tokens::ui_text_ms;
+use okena_workspace::settings::AgentMenuItem;
 
 use super::Sidebar;
 
 /// How long the snooze shortcut, and the menu's first item, put an agent away.
 pub const SNOOZE_DEFAULT_MS: u64 = 60 * 60 * 1000;
 
-/// The agent menu's snooze lengths: label and milliseconds.
-pub(super) const SNOOZE_CHOICES: [(&str, u64); 3] = [
-    ("Snooze 1 hour", SNOOZE_DEFAULT_MS),
-    ("Snooze 4 hours", 4 * 60 * 60 * 1000),
-    ("Snooze 1 day", 24 * 60 * 60 * 1000),
+/// The agent menu's snooze lengths: item, label and milliseconds.
+pub(super) const SNOOZE_CHOICES: [(AgentMenuItem, &str, u64); 3] = [
+    (AgentMenuItem::SnoozeHour, "Snooze 1 hour", SNOOZE_DEFAULT_MS),
+    (AgentMenuItem::SnoozeFourHours, "Snooze 4 hours", 4 * 60 * 60 * 1000),
+    (AgentMenuItem::SnoozeDay, "Snooze 1 day", 24 * 60 * 60 * 1000),
 ];
 
 /// How long until `until`, from `now`, in a word or two: "in 40 min".
