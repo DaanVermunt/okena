@@ -23,7 +23,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use okena_core::theme::ThemeColors;
-use okena_ui::icon_button::icon_button_sized;
+use okena_ui::icon_button::{icon_button_bare_sized, icon_button_sized};
 use okena_ui::simple_input::{SimpleInput, SimpleInputState};
 use okena_ui::tokens::ui_text_md;
 
@@ -382,7 +382,7 @@ pub fn render_search_bar<V: 'static>(
         })
         .child({
             let on_close = cb.on_close.clone();
-            icon_button_sized("in-page-search-close-btn", "icons/close.svg", 24.0, 14.0, t)
+            icon_button_bare_sized("in-page-search-close-btn", "icons/close.svg", 24.0, 14.0, t)
                 .hover(|s| s.bg(gpui::rgba(0xf14c4c99)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| (on_close)(this, window, cx)))
