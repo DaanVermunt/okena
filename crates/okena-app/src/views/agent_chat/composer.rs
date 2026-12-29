@@ -70,7 +70,7 @@ impl Menu {
                 .map(|(name, description)| SlashCommand {
                     name: name.to_string(),
                     description: description.to_string(),
-                    in_terminal: false,
+                    ..Default::default()
                 })
                 .collect();
             Self { title, choices: true, start, caret, found: matching(word, &choices), selected: 0 }
@@ -101,6 +101,9 @@ pub struct Composer {
     /// Where the menu's word was last painted.
     menu_at: Option<Point<Pixels>>,
     menu_scroll: ScrollHandle,
+    /// How many rows the box has at least: more while a command's argument
+    /// hint needs them.
+    min_rows: usize,
     _events: Option<Subscription>,
 }
 
@@ -119,6 +122,7 @@ impl Composer {
             chosen: None,
             menu_at: None,
             menu_scroll: ScrollHandle::new(),
+            min_rows: MIN_ROWS,
             _events: None,
         }
     }
@@ -253,6 +257,18 @@ impl Composer {
         self.ensure(window, cx).update(cx, |input, cx| input.focus(window, cx));
     }
 
+    /// Focus the box with what is typed next going in as text: out of vim's
+    /// other modes, after the caret.
+    pub fn take_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+        if self.commanding(cx) {
+            self.edit(window, cx, |vim, buf| {
+                vim.escape(buf);
+                vim.key(Key::Char('a'), buf);
+            });
+        }
+    }
+
     /// The mode and the command typed so far, when vim is on.
     pub fn vim_status(&self, cx: &App) -> Option<(Mode, String)> {
         vim_on(cx).then(|| (self.vim.mode(), self.vim.partial()))
@@ -266,7 +282,7 @@ impl Composer {
                 let placeholder = self.placeholder;
                 let input = cx.new(|cx| {
                     TextareaState::new(window, cx)
-                        .auto_grow(MIN_ROWS, MAX_ROWS)
+                        .auto_grow(self.min_rows, MAX_ROWS)
                         .submit_on_enter(true)
                         .placeholder(placeholder)
                 });
@@ -459,6 +475,7 @@ impl Render for Composer {
         let images = self.images.clone();
         let this = cx.weak_entity();
         let menu = self.render_menu(&input, window, cx);
+        let hint = self.render_argument_hint(&input, cx);
         div()
             .relative()
             .w_full()
@@ -545,11 +562,94 @@ impl Render for Composer {
                     .size_full(),
                 )
             })
+            .children(hint)
             .children(menu)
     }
 }
 
 impl Composer {
+    /// The message with what can follow its command written after it, and
+    /// where that starts.
+    fn hinted(&self, cx: &App) -> Option<(String, usize)> {
+        let mut text = self.value(cx);
+        let hint = model::argument_hint(&text, &self.commands)?;
+        if !text.ends_with(' ') {
+            text.push(' ');
+        }
+        let start = text.len();
+        text.push_str(hint);
+        Some((text, start))
+    }
+
+    /// Give the box at least `rows`, within what it may grow to.
+    fn set_min_rows(&mut self, rows: usize, cx: &mut Context<Self>) {
+        let rows = rows.clamp(MIN_ROWS, MAX_ROWS);
+        if self.min_rows == rows {
+            return;
+        }
+        self.min_rows = rows;
+        if let Some(input) = &self.input {
+            input.update(cx, |input, cx| input.set_auto_grow(rows, MAX_ROWS, cx));
+        }
+        // The chat above makes room, as for a typed row.
+        cx.emit(ComposerEvent::Changed);
+        cx.notify();
+    }
+
+    /// What can follow the command just typed, muted behind the caret, as Zed
+    /// shows it. A textarea has no text that isn't part of the message, so this
+    /// is painted over it.
+    fn render_argument_hint(&mut self, input: &Entity<TextareaState>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some((text, start)) = self.hinted(cx) else {
+            self.set_min_rows(MIN_ROWS, cx);
+            return None;
+        };
+        let text = SharedString::from(text);
+        // Fainter than muted, so it doesn't pass for something typed.
+        let color = Hsla::from(rgb(theme(cx).text_muted)).opacity(0.7);
+        let font_size = ui_text_md(cx);
+        let (this, input) = (cx.weak_entity(), input.clone());
+        let paint = canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let state = input.read(cx);
+                let (Some(bounds), Some(line_height)) = (state.text_bounds(), state.line_height()) else {
+                    return;
+                };
+                let font = window.text_style().font();
+                let run = |len, color| TextRun {
+                    len,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                // The command too, unseen: the hint goes on from it, and wraps
+                // to the start of the row like typed text.
+                let runs = [run(start, transparent_black()), run(text.len() - start, color)];
+                let Ok(lines) =
+                    window.text_system().shape_text(text.clone(), font_size, &runs, Some(bounds.size.width), None)
+                else {
+                    return;
+                };
+                let Some(line) = lines.first() else {
+                    return;
+                };
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let _ = line.paint(bounds.origin, line_height, TextAlign::Left, None, window, cx);
+                });
+                let rows = line.wrap_boundaries().len() + 1;
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_min_rows(rows, cx));
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+        Some(paint.into_any_element())
+    }
+
     /// The command menu, above the word it is for, and the selected entry's
     /// description beside it.
     fn render_menu(&self, input: &Entity<TextareaState>, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -678,7 +778,7 @@ impl Composer {
 #[cfg(test)]
 mod tests {
     // Not `use super::*`: the gpui glob would shadow `#[test]`.
-    use super::{Composer, ComposerEvent, changed};
+    use super::{Composer, ComposerEvent, SlashCommand, changed};
     use crate::settings::{GlobalSettings, SettingsState};
     use crate::theme::{AppTheme, GlobalTheme, ThemeMode};
     use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
@@ -791,6 +891,19 @@ mod tests {
     }
 
     #[gpui::test]
+    fn dictated_words_are_text_in_any_mode(cx: &mut TestAppContext) {
+        let (composer, _, vcx) = open(cx, true);
+        vcx.simulate_input("fix");
+        // Normal mode, a half-typed command, a selection.
+        for keys in ["escape", "escape d", "escape v"] {
+            vcx.simulate_keystrokes(keys);
+            vcx.update(|window, cx| composer.update(cx, |c, cx| c.take_text(window, cx)));
+            vcx.simulate_input(" dd");
+        }
+        assert_eq!(text(&composer, vcx), "fix dd dd dd");
+    }
+
+    #[gpui::test]
     fn a_slash_anywhere_offers_commands_to_pick_with_the_keyboard(cx: &mut TestAppContext) {
         let (composer, events, vcx) = open(cx, true);
         let offered = |vcx: &mut VisualTestContext| {
@@ -843,6 +956,49 @@ mod tests {
         assert!(events.borrow().is_empty());
         vcx.simulate_keystrokes("enter");
         assert_eq!(*events.borrow(), ["submit"]);
+    }
+
+    /// The hint follows a command until something else does, and the box has
+    /// room for all of it.
+    #[gpui::test]
+    fn a_command_shows_what_can_follow_it(cx: &mut TestAppContext) {
+        let (composer, events, vcx) = open(cx, false);
+        let long = "[--option] ".repeat(60);
+        vcx.update(|_, cx| {
+            composer.update(cx, |c, _| {
+                c.add_commands(vec![
+                    SlashCommand { name: "qa-round".into(), argument_hint: "[all|mine]".into(), ..Default::default() },
+                    SlashCommand { name: "wide".into(), argument_hint: long, ..Default::default() },
+                ])
+            })
+        });
+        let hinted = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|_, cx| composer.read(cx).hinted(cx).map(|(text, _)| text))
+        };
+        let height = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|_, cx| composer.read(cx).input.as_ref().unwrap().read(cx).input_bounds().size.height)
+        };
+        let empty = height(vcx);
+
+        vcx.simulate_input("/qa");
+        assert_eq!(hinted(vcx), None);
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(hinted(vcx).as_deref(), Some("/qa-round [all|mine]"));
+        assert_eq!(text(&composer, vcx), "/qa-round ", "shown, not written");
+        assert_eq!(height(vcx), empty);
+        vcx.simulate_input("m");
+        assert_eq!(hinted(vcx), None);
+        vcx.simulate_keystrokes("backspace backspace");
+        assert_eq!(hinted(vcx).as_deref(), Some("/qa-round [all|mine]"), "with the space it lacks");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(*events.borrow(), ["submit"]);
+
+        vcx.update(|_, cx| composer.update(cx, |c, cx| c.set_value("/wide ", cx)));
+        assert!(height(vcx) > empty, "room for every row of it");
+        vcx.simulate_input("x");
+        assert_eq!(height(vcx), empty);
     }
 
     /// An image is a letter to every edit, and an undo brings back the image.

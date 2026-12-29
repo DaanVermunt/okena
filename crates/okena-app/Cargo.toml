@@ -91,6 +91,11 @@ time = { version = "0.3", features = ["local-offset"] }
 [target.'cfg(not(windows))'.dependencies]
 notify-rust = "4"
 
+# Starting the system's dictation from the agent chat.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7.2"
 windows-registry = "0.6"
