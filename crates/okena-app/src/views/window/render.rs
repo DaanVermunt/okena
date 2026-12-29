@@ -1104,6 +1104,86 @@ impl WindowView {
             .flatten();
         format_native_title(enabled, name)
     }
+
+    /// Apply the resize in progress, if there is one, to where the mouse is now.
+    fn resize_to(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let active_drag = self.active_drag.clone();
+        let active_drag = active_drag.borrow();
+        let Some(state) = active_drag.as_ref() else {
+            return;
+        };
+        match state {
+            DragState::Sidebar => {
+                // Handle sidebar resize
+                let new_width = f32::from(event.position.x);
+                self.sidebar_ctrl.set_width(new_width);
+                // Persist through global SettingsState (debounced)
+                let width = self.sidebar_ctrl.width();
+                settings_entity(cx).update(cx, |s, cx| s.set_sidebar_width(width, cx));
+                cx.notify();
+            }
+            DragState::ServicePanel {
+                project_id,
+                initial_mouse_y,
+                initial_height,
+            } => {
+                // Dragging up increases height, dragging down decreases
+                let delta = initial_mouse_y - f32::from(event.position.y);
+                let new_height = initial_height + delta;
+                let project_id = project_id.clone();
+                if let Some(col) = self.project_columns.get(&project_id).cloned() {
+                    col.update(cx, |col, cx| {
+                        col.set_service_panel_height(new_height, cx);
+                    });
+                }
+            }
+            DragState::HarnessLane {
+                initial_mouse_x,
+                initial_fraction,
+                total_width,
+            } => {
+                // Computed from the gesture's origin rather
+                // than per-frame deltas, which drift over a
+                // long drag.
+                if *total_width > 0.0 {
+                    let delta = f32::from(event.position.x) - initial_mouse_x;
+                    let fraction = initial_fraction + delta / total_width;
+                    if let Some(pane) = self.active_harness_pane(cx) {
+                        pane.update(cx, |pane, cx| {
+                            pane.set_lane_fraction(fraction, cx);
+                        });
+                    }
+                }
+            }
+            DragState::HookPanel {
+                project_id,
+                initial_mouse_y,
+                initial_height,
+            } => {
+                let delta = initial_mouse_y - f32::from(event.position.y);
+                let new_height = initial_height + delta;
+                let project_id = project_id.clone();
+                if let Some(col) = self.project_columns.get(&project_id).cloned() {
+                    col.update(cx, |col, cx| {
+                        col.set_hook_panel_height(new_height, cx);
+                    });
+                }
+            }
+            _ => {
+                // Handle split and project column resize
+                compute_resize(
+                    self.window_id,
+                    event.position,
+                    state,
+                    &self.workspace,
+                    cx,
+                );
+                // Bypass all .cached() views so terminal elements
+                // repaint with new bounds during drag.
+                window.refresh();
+            }
+        }
+    }
 }
 
 impl Render for WindowView {
@@ -1167,87 +1247,9 @@ impl Render for WindowView {
                     }
                 },
             ))
-            // Global mouse move handler for resize and auto-hide
-            .on_mouse_move(cx.listener({
-                let active_drag = active_drag.clone();
-                let workspace = workspace.clone();
-                move |this, event: &MouseMoveEvent, window, cx| {
-                    // Handle resize drag
-                    if let Some(ref state) = *active_drag.borrow() {
-                        match state {
-                            DragState::Sidebar => {
-                                // Handle sidebar resize
-                                let new_width = f32::from(event.position.x);
-                                this.sidebar_ctrl.set_width(new_width);
-                                // Persist through global SettingsState (debounced)
-                                let width = this.sidebar_ctrl.width();
-                                settings_entity(cx)
-                                    .update(cx, |s, cx| s.set_sidebar_width(width, cx));
-                                cx.notify();
-                            }
-                            DragState::ServicePanel {
-                                project_id,
-                                initial_mouse_y,
-                                initial_height,
-                            } => {
-                                // Dragging up increases height, dragging down decreases
-                                let delta = initial_mouse_y - f32::from(event.position.y);
-                                let new_height = initial_height + delta;
-                                let project_id = project_id.clone();
-                                if let Some(col) = this.project_columns.get(&project_id).cloned() {
-                                    col.update(cx, |col, cx| {
-                                        col.set_service_panel_height(new_height, cx);
-                                    });
-                                }
-                            }
-                            DragState::HarnessLane {
-                                initial_mouse_x,
-                                initial_fraction,
-                                total_width,
-                            } => {
-                                // Computed from the gesture's origin rather
-                                // than per-frame deltas, which drift over a
-                                // long drag.
-                                if *total_width > 0.0 {
-                                    let delta = f32::from(event.position.x) - initial_mouse_x;
-                                    let fraction = initial_fraction + delta / total_width;
-                                    if let Some(pane) = this.active_harness_pane(cx) {
-                                        pane.update(cx, |pane, cx| {
-                                            pane.set_lane_fraction(fraction, cx);
-                                        });
-                                    }
-                                }
-                            }
-                            DragState::HookPanel {
-                                project_id,
-                                initial_mouse_y,
-                                initial_height,
-                            } => {
-                                let delta = initial_mouse_y - f32::from(event.position.y);
-                                let new_height = initial_height + delta;
-                                let project_id = project_id.clone();
-                                if let Some(col) = this.project_columns.get(&project_id).cloned() {
-                                    col.update(cx, |col, cx| {
-                                        col.set_hook_panel_height(new_height, cx);
-                                    });
-                                }
-                            }
-                            _ => {
-                                // Handle split and project column resize
-                                compute_resize(
-                                    this.window_id,
-                                    event.position,
-                                    state,
-                                    &workspace,
-                                    cx,
-                                );
-                                // Bypass all .cached() views so terminal elements
-                                // repaint with new bounds during drag.
-                                window.refresh();
-                            }
-                        }
-                    }
-
+            // Global mouse move handler for auto-hide
+            .on_mouse_move(
+                cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
                     // Handle auto-hide: check if mouse left the sidebar area
                     if sidebar_auto_hide && sidebar_hover_shown {
                         // Add small margin for smoother interaction
@@ -1256,8 +1258,26 @@ impl Render for WindowView {
                             this.hide_sidebar_on_leave(cx);
                         }
                     }
-                }
-            }))
+                }),
+            )
+            // Global mouse move handler for resize. A window event like the mouse
+            // up below, not `on_mouse_move`: that only fires while this element
+            // is hovered, which it is not over an artifact's web view.
+            .child(
+                canvas(|_bounds, _window, _cx| {}, {
+                    let this = cx.entity().downgrade();
+                    move |_bounds, _prepaint, window, _cx| {
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                this.update(cx, |this, cx| this.resize_to(e, window, cx))
+                                    .ok();
+                            }
+                        });
+                    }
+                })
+                .absolute()
+                .size_full(),
+            )
             // Global mouse up handler to end resize (registered via window event
             // to reliably fire regardless of which child element the cursor is over)
             .child(

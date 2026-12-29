@@ -9,6 +9,7 @@
 //! The transcript has no push, so the view polls it.
 
 mod composer;
+mod dictation;
 mod images;
 mod model;
 mod select;
@@ -1041,15 +1042,17 @@ impl AgentChat {
                             )
                             .into_any_element()
                     }
-                    RenderedNode::Table { header, rows } => v_flex()
-                        .w_full()
-                        .children(header.into_iter().chain(rows).map(|line| {
+                    RenderedNode::Table { header, rows } => {
+                        let lines = header.into_iter().chain(rows).map(|line| {
                             self.shown.extend(line.text_runs.into_iter().map(|run| (row, run)));
                             line.div
-                        }))
-                        .into_any_element(),
+                        });
+                        okena_markdown::ScrollingTable::new("table", lines).into_any_element()
+                    }
                 };
-                Some(div().w_full().pt(above).pb(below).child(block).into_any_element())
+                // The id keeps how far a table is scrolled to that table.
+                let id = SharedString::from(format!("chat-block-{key}-{idx}"));
+                Some(div().id(id).w_full().pt(above).pb(below).child(block).into_any_element())
             })
             .collect()
     }
@@ -1225,6 +1228,14 @@ impl AgentChat {
                                     icon("agent-chat-interrupt", "icons/stop.svg", "Interrupt (Esc)")
                                         .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx))),
                                 )
+                            })
+                            .when(dictation::AVAILABLE, |d| {
+                                d.child(icon("agent-chat-dictate", "icons/mic.svg", "Dictate").on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.composer.update(cx, |composer, cx| composer.take_text(window, cx));
+                                        dictation::start(window);
+                                    },
+                                )))
                             })
                             .child(
                                 icon("agent-chat-send", "icons/send.svg", "Send (Enter) · Shift+Enter for a new line")

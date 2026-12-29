@@ -80,6 +80,8 @@ pub enum Flow {
     LoopConflict,
     /// Telling a looped agent its branch must catch up with its base.
     LoopBehind,
+    /// Telling a looped agent its PR was thrown out of the merge queue.
+    LoopQueue,
     /// Telling a looped agent that reported done that its goal does not hold yet.
     LoopNotDone,
     /// Nudging a looped agent idle with its goal unmet.
@@ -157,6 +159,7 @@ impl Flow {
             Flow::LoopReview => "loop-review",
             Flow::LoopConflict => "loop-conflict",
             Flow::LoopBehind => "loop-behind",
+            Flow::LoopQueue => "loop-queue",
             Flow::LoopNotDone => "loop-not-done",
             Flow::LoopStalled => "loop-stalled",
             Flow::MachineSetup => "machine-setup",
@@ -197,6 +200,7 @@ impl Flow {
             Flow::LoopReview => "Loop: review comments",
             Flow::LoopConflict => "Loop: conflicts",
             Flow::LoopBehind => "Loop: behind base",
+            Flow::LoopQueue => "Loop: out of the merge queue",
             Flow::LoopNotDone => "Loop: not done yet",
             Flow::LoopStalled => "Loop: stalled",
             Flow::MachineSetup => "Set up a machine",
@@ -344,6 +348,7 @@ impl Flow {
             Flow::LoopReview => &["pr", "number", "url", "count", "decision"],
             Flow::LoopConflict => &["pr", "number", "url", "base"],
             Flow::LoopBehind => &["pr", "number", "url", "base"],
+            Flow::LoopQueue => &["pr", "number", "url", "base", "reason", "checks", "log"],
             Flow::LoopNotDone => &["pr", "number", "url", "goal", "missing"],
             Flow::LoopStalled => &["pr", "number", "url", "goal", "missing", "minutes"],
             Flow::MachineSetup => &["machine", "destination", "probe", "repos"],
@@ -520,6 +525,7 @@ impl Flow {
             Flow::LoopReview,
             Flow::LoopConflict,
             Flow::LoopBehind,
+            Flow::LoopQueue,
             Flow::LoopNotDone,
             Flow::LoopStalled,
             Flow::MachineSetup,
@@ -564,6 +570,7 @@ impl Flow {
                 | Flow::LoopReview
                 | Flow::LoopConflict
                 | Flow::LoopBehind
+                | Flow::LoopQueue
                 | Flow::LoopNotDone
                 | Flow::LoopStalled
         )

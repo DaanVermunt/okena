@@ -123,6 +123,14 @@ export function liveTerminals(workspace: StateResponse | null): Set<string> | nu
  * daemon says. A running agent the daemon has not described shows as working.
  */
 export function sessionActivity(p: ApiProject, live: Set<string> | null): AgentActivity {
+  const activity = agentActivity(p, live);
+  // Its loop has a question open: it needs you, though the agent only waits.
+  if (p.agent?.loop?.question && activity !== "stopped" && !wantsAttention(activity)) return "needs_input";
+  return activity;
+}
+
+/** What the agent itself is doing, whatever its loop needs. */
+export function agentActivity(p: ApiProject, live: Set<string> | null): AgentActivity {
   const running = collectTerminalIds(p.layout).filter((id) => !live || live.has(id));
   if (running.length === 0) return "stopped";
   for (const id of running) {

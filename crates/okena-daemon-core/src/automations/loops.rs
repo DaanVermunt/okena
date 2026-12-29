@@ -43,7 +43,57 @@ pub async fn tick(engine: &mut Engine, config: &AutomationsConfig) {
     for session in sessions {
         tick_one(engine, config, &session).await;
     }
+    settle_ended(engine).await;
     loops::prune(&mut engine.state.loops);
+}
+
+/// Minutes between looks at an ended loop whose question is still open.
+const ENDED_EVERY_MINUTES: i64 = 5;
+
+/// Take the question off ended loops whose PR has since been settled: merged,
+/// closed or reopened by hand, or its session closed.
+async fn settle_ended(engine: &mut Engine) {
+    if now_secs() / 60 % ENDED_EVERY_MINUTES != 0 {
+        return;
+    }
+    let open: Vec<(String, Option<PrRef>)> = engine
+        .state
+        .loops
+        .iter()
+        .filter(|l| l.phase.is_finished() && l.question.is_some())
+        .map(|l| (l.session.clone(), l.pr.clone()))
+        .collect();
+    for (session, pr) in open {
+        let gone = agent_facts(engine, &session).gone;
+        let state = match pr {
+            Some(pr) if !gone => match read_pr(&pr).await {
+                Ok(facts) => facts.map(|f| f.state),
+                // Unreachable: look again later.
+                Err(_) => continue,
+            },
+            // It gave up before there was a PR: only its session says more.
+            None if !gone => continue,
+            _ => None,
+        };
+        with_ended(engine, &session, |l| loops::settle_ended(l, gone, state));
+    }
+}
+
+/// Change `session`'s ended loop with a question, and show it.
+fn with_ended(engine: &mut Engine, session: &str, change: impl FnOnce(&mut LoopState)) {
+    let config = engine.config();
+    let Some(l) = engine
+        .state
+        .loops
+        .iter_mut()
+        .rfind(|l| l.session == session && l.phase.is_finished() && l.question.is_some())
+    else {
+        return;
+    };
+    change(l);
+    let summary = l.summary(&config.loops);
+    engine.set_session_loop(session, Some(summary));
+    engine.save();
 }
 
 /// One loop: read, decide, act, mirror.
@@ -131,10 +181,15 @@ fn agent_facts(engine: &Engine, session: &str) -> AgentFacts {
         matches!(a.state, Some(AgentState::Done | AgentState::ReadyForReview))
             .then(|| a.reported_at.unwrap_or(0))
     });
+    let asking = p
+        .agent
+        .as_ref()
+        .is_some_and(|a| a.state == Some(AgentState::NeedsInput));
     AgentFacts {
         gone: false,
         idle,
         claimed_done,
+        asking,
     }
 }
 
@@ -317,7 +372,7 @@ async fn perform(
                 mut vars,
                 runs,
             } => {
-                if kind == NudgeKind::CiFailed {
+                if matches!(kind, NudgeKind::CiFailed | NudgeKind::Queue) {
                     vars.insert("log", log_tail(&url, &runs).await);
                 }
                 let text = engine.render_flow(flow(kind), &vars);
@@ -350,8 +405,11 @@ async fn perform(
                             "[automations] loop {}: arming auto-merge: {e}",
                             state.session
                         );
-                        state.auto_merge_armed = false;
-                        state.detail = format!("could not arm auto-merge: {e}");
+                        for action in loops::arming_failed(state, &e, now_secs()) {
+                            if let LoopAction::Escalate(text) = action {
+                                engine.toast(Toast::warning(text));
+                            }
+                        }
                     }
                 }
             }
@@ -413,6 +471,7 @@ fn flow(kind: NudgeKind) -> Flow {
         NudgeKind::Review => Flow::LoopReview,
         NudgeKind::Conflict => Flow::LoopConflict,
         NudgeKind::Behind => Flow::LoopBehind,
+        NudgeKind::Queue => Flow::LoopQueue,
         NudgeKind::NotDone => Flow::LoopNotDone,
         NudgeKind::Stalled => Flow::LoopStalled,
     }
@@ -469,6 +528,8 @@ impl Engine {
         let now = now_secs();
         let Some(goal) = goal else {
             let Some(mut state) = take_running(self, &session) else {
+                // Nothing to stop: it says the ended loop's question was seen.
+                with_ended(self, &session, |l| l.question = None);
                 return Ok(serde_json::json!({ "session": session, "looped": false }));
             };
             let actions = loops::cancel(&mut state, now);

@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use okena_automations::claims::{End, HeldClaim, MAX_RELEASE_FAILURES, SessionLook, end};
+use okena_automations::claims::{Carried, End, HeldClaim, MAX_RELEASE_FAILURES, SessionLook, end};
 use okena_core::api::{ActionRequest, CommandResult};
 use okena_core::claims::{Claimant, StartClaim};
 use okena_core::harness::AgentState;
@@ -294,12 +294,28 @@ fn look(ws: &Workspace, session: Option<&str>) -> SessionLook {
     }
 }
 
+/// How far the session's loop has got. With loops turned off nothing carries
+/// it on, so the agent's word counts again.
+fn carried(ws: &Workspace, session: Option<&str>, loops_enabled: bool) -> Carried {
+    if !loops_enabled {
+        return Carried::No;
+    }
+    let agent = session
+        .and_then(|id| ws.project(id))
+        .and_then(|p| p.agent.as_ref());
+    Carried::of(agent.and_then(|a| a.looped.as_ref()))
+}
+
 /// Follow every claim in the ledger to its end. Runs each minute, on the
 /// supervisor loop.
-pub async fn tick(workspace: &Arc<Mutex<Workspace>>) {
+pub async fn tick(workspace: &Arc<Mutex<Workspace>>, loops_enabled: bool) {
     let held = with_ledger(|l| l.clone());
     for claim in held {
-        let session = look(&workspace.lock(), claim.session.as_deref());
+        let (session, carried) = {
+            let ws = workspace.lock();
+            let id = claim.session.as_deref();
+            (look(&ws, id), carried(&ws, id, loops_enabled))
+        };
         let (repo, branch) = (claim.repo.clone(), claim.branch.clone());
         let pr = if repo.is_empty() || branch.is_empty() {
             Ok(None)
@@ -312,7 +328,8 @@ pub async fn tick(workspace: &Arc<Mutex<Workspace>>) {
             // GitHub unreachable: decide next minute.
             continue;
         };
-        let how = match end(session, pr.as_ref().map(|(s, u)| (s.as_str(), u.as_str()))) {
+        let pr = pr.as_ref().map(|(s, u)| (s.as_str(), u.as_str()));
+        let how = match end(session, carried, pr) {
             End::Hold => continue,
             End::Done { pr_url } => Release::Done { pr_url },
             End::Free { reason } => {

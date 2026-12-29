@@ -253,7 +253,7 @@ no tabs to open a command in; there the key reaches the terminal program.
 | `sidebar.show_agents` | bool | `true` | Show the cross-project AGENTS section in the sidebar: agents running outside an agent session. Off hides it entirely; tab indicators and agent notifications still work |
 | `sidebar.agent_list.default_view` | string | `"project_activity"` | The Agents list's view in a new window: `"project_activity"`, `"project_name"` or `"activity"`. Choosing one in Settings also switches the open windows |
 | `sidebar.agent_list.card` | object | `{}` | What an agent's card shows and offers: `agent`, `status`, `ticket`, `pull_request`, `delete_merged` (on unless `false`), `settle`, `snooze` (off unless `true`). An agent that needs you always says so |
-| `sidebar.agent_list.projects` | object | `{}` | Per project id, the same `card` keys plus `sort` (`"name"` or `"activity"`, the order in that project's section). A key left out follows `card`. Edited with a project picked in Settings → Agent List |
+| `sidebar.agent_list.projects` | object | `{}` | Per project id, the same `card` keys plus `sort` (`"name"`, `"activity"` or `"custom"`, the order in that project's section). A key left out follows `card`. Edited with a project picked in Settings → Agent List |
 
 #### Status Bar
 
@@ -760,8 +760,8 @@ Set `enabled` to `false` to disable a specific binding without removing it:
 | `FocusIslandSearch` | `Cmd+F` / `Ctrl+F` (outside a terminal) | Put the cursor in the search island on Tasks and the Library, opening it if it is closed |
 | `ToggleOverviewSearch` | `Cmd+Shift+S` / `Ctrl+Shift+S` | Open or close the search island on Tasks and the Library |
 | `ScrollUp` / `ScrollDown` | `Shift+PgUp` / `Shift+PgDn` | Scroll terminal output |
-| `ZoomIn` / `ZoomOut` | `Cmd+=` / `Cmd+-` | Zoom terminal font |
-| `ResetZoom` | `Cmd+0` (in terminal) | Reset terminal zoom |
+| `ZoomIn` / `ZoomOut` | `Cmd+=` / `Cmd+-` | Zoom terminal font, or the page of an artifact tab |
+| `ResetZoom` | `Cmd+0` (in terminal) | Reset terminal or page zoom |
 | `FocusNextTerminal` | `Cmd+Shift+]` / `Ctrl+Alt+PageDown` | Focus next terminal |
 | `FocusPrevTerminal` | `Cmd+Shift+[` / `Ctrl+Alt+PageUp` | Focus previous terminal |
 | `FocusLeft/Right/Up/Down` | `Cmd+Alt+Arrow` | Directional focus navigation |

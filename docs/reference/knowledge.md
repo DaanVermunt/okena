@@ -429,6 +429,7 @@ an override of your own stays where you put it and simply stops applying.
 | `loop-ci-failed` | A [loop](automations.md#loops) telling its agent CI failed: the failing checks and a log tail | `pr`, `number`, `url`, `checks`, `log` |
 | `loop-review` | A loop telling its agent the PR has unresolved review threads | `pr`, `number`, `url`, `count`, `decision` |
 | `loop-conflict`, `loop-behind` | A loop telling its agent the branch conflicts with, or must catch up with, its base | `pr`, `number`, `url`, `base` |
+| `loop-queue` | A loop telling its agent the PR was thrown out of the merge queue: why, and what failed on the queue's commit | `pr`, `number`, `url`, `base`, `reason`, `checks`, `log` |
 | `loop-not-done` | A loop answering an agent that reported done before the goal holds | `pr`, `number`, `url`, `goal`, `missing` |
 | `loop-stalled` | A loop nudging an agent idle with its goal unmet | `pr`, `number`, `url`, `goal`, `missing`, `minutes` |
 | `project-verify` | QA at the end of a [project run](automations.md#project-runs): the Verify ticket's agent tests the base branch with a test environment and the `okena_test_*` tools, files a fix ticket under the Verify ticket for each failure, and records a verdict. Sent within `task-start` as its note. `tickets` lists what the run built; `previous` is the last round's failures, else empty | `project`, `url`, `project_id`, `change`, `key`, `title`, `tickets`, `round`, `previous` |

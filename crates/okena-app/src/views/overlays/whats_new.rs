@@ -13,7 +13,7 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_component::scroll::ScrollableElement;
 use okena_ext_updater::{ReleaseNote, ReleaseNotes};
-use okena_markdown::{MarkdownDocument, RenderedNode};
+use okena_markdown::{MarkdownDocument, RenderedNode, ScrollingTable};
 use okena_ui::code_block::code_block_container;
 
 pub enum WhatsNewEvent {
@@ -201,12 +201,10 @@ impl WhatsNewModal {
                     )
                     .into_any_element()
             }
-            Some(RenderedNode::Table { header, rows }) => div()
-                .flex()
-                .flex_col()
-                .children(header.map(|h| h.div))
-                .children(rows.into_iter().map(|row| row.div))
-                .into_any_element(),
+            Some(RenderedNode::Table { header, rows }) => {
+                ScrollingTable::new("table", header.into_iter().chain(rows).map(|row| row.div))
+                    .into_any_element()
+            }
             None => div().into_any_element(),
         };
         div()
@@ -228,7 +226,10 @@ impl WhatsNewModal {
                 self.render_section_header(*section, &sections[*section], &t, cx)
             }
             Some(Row::Block { section, node }) => {
-                Self::render_block(&sections[*section].doc, *node, &t, cx)
+                div()
+                    .id(("whats-new-block", idx))
+                    .child(Self::render_block(&sections[*section].doc, *node, &t, cx))
+                    .into_any_element()
             }
             None => div().into_any_element(),
         }

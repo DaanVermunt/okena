@@ -107,7 +107,11 @@ fn now_ms() -> u64 {
 pub(super) fn activity(info: &AgentSessionInfo, idle_ms: u64) -> Activity {
     let live = info
         .running
-        .then(|| info.live.unwrap_or(AgentActivity::Working));
+        .then(|| info.live.unwrap_or(AgentActivity::Working))
+        .map(|a| {
+            let question = info.looped.as_ref().is_some_and(|l| l.question.is_some());
+            a.with_loop_question(question)
+        });
     match live {
         Some(AgentActivity::NeedsInput | AgentActivity::Blocked | AgentActivity::Unknown) => {
             Activity::NeedsYou(Urgency::Blocking)
@@ -486,6 +490,16 @@ mod tests {
         // Any loop at all: it carries the PR on, whatever its phase.
         waiting.looped = Some(Default::default());
         assert_eq!(activity(&waiting, 0), Activity::InReview);
+    }
+
+    #[test]
+    fn a_loop_with_a_question_needs_you() {
+        let mut asking = info(true, Some(AgentActivity::Waiting));
+        asking.looped = Some(okena_core::agent_loop::AgentLoop {
+            question: Some("PR #7 is ready for review, but nobody is asked".into()),
+            ..Default::default()
+        });
+        assert_eq!(activity(&asking, 0), Activity::NeedsYou(Urgency::Blocking));
     }
 
     #[test]

@@ -285,7 +285,7 @@ impl Engine {
     async fn minute(&mut self) {
         // Claims: every start of work on this machine, whoever asked for it
         // (a person, an agent, cmd-twr), is followed to its end.
-        crate::claims::tick(&self.workspace).await;
+        crate::claims::tick(&self.workspace, self.config().loops.enabled).await;
         // The fleet curator has its own switch, checked on ask.
         self.deliver_fleet().await;
         let config = self.config();

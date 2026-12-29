@@ -95,6 +95,50 @@ impl AgentSessionPanel {
             .child(label.into())
     }
 
+    /// What the loop needs a person for. It stays until the PR shows it was
+    /// settled; on a loop that ended, **Got it** takes it off too.
+    fn loop_question(
+        &self,
+        l: &okena_core::agent_loop::AgentLoop,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let t = theme(cx);
+        let question = l.question.clone()?;
+        Some(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(with_alpha(t.warning, 0.12))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(ui_text_ms(cx))
+                        .text_color(rgb(t.text_primary))
+                        .child(question),
+                )
+                .when(l.phase.is_finished(), |d| {
+                    d.child(
+                        h_flex().child(
+                            self.pill_button(
+                                "agent-panel-loop-question-seen",
+                                None,
+                                "Got it",
+                                t.text_secondary,
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _window, cx| this.set_loop(None, cx))),
+                        ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     /// What can be done with the session's open PR, under it: loop the agent
     /// on it until it is merged. While a loop runs, where it is and the way to
     /// stop it.
@@ -130,6 +174,7 @@ impl AgentSessionPanel {
             if let Some(detail) = l.detail.clone() {
                 strip = strip.child(self.note(detail, cx));
             }
+            strip = strip.children(self.loop_question(l, cx));
         }
         let mut buttons = h_flex().gap(px(6.0)).flex_wrap();
         if running.is_some() {
@@ -777,7 +822,7 @@ impl AgentSessionPanel {
             .map(|l| {
                 let (text, color) = Self::loop_summary(l, &t);
                 let running = !l.phase.is_finished();
-                h_flex()
+                let row = h_flex()
                     .w_full()
                     .min_w_0()
                     .items_center()
@@ -803,7 +848,13 @@ impl AgentSessionPanel {
                             )
                             .on_click(cx.listener(|this, _, _window, cx| this.set_loop(None, cx))),
                         )
-                    })
+                    });
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .child(row)
+                    .children(self.loop_question(l, cx))
                     .into_any_element()
             });
 

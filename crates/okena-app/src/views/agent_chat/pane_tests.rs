@@ -333,6 +333,85 @@ fn the_conversation_is_selected_and_copied(cx: &mut TestAppContext) {
     assert_eq!(vcx.update(|_, cx| chat.read(cx).composer.read(cx).value(cx)), "ok");
 }
 
+/// A table wider than the chat: sideways moves the table, up and down the
+/// chat, its bar drags without selecting, and what comes into view is selected
+/// like any text.
+#[gpui::test]
+fn a_wide_table_scrolls_inside_the_conversation(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        let theme = cx.new(|_| AppTheme::new(ThemeMode::Dark, true));
+        cx.set_global(GlobalTheme(theme));
+        let settings = cx.new(|_| SettingsState::new(Default::default()));
+        cx.set_global(GlobalSettings(settings));
+        cx.set_global(okena_ui::tokens::GlobalUiFontSize(|_| 13.0));
+    });
+    let config = serde_json::json!({"id": "c", "name": "x", "host": "127.0.0.1", "port": 1});
+    let client = RemoteActionClient::new(serde_json::from_value(config).unwrap(), String::new());
+    let cell = "a cell with quite some words in it, so the table is wide";
+    let table = format!("| A | B | C | D |\n| --- | --- | --- | --- |\n| {cell} | {cell} | {cell} | last |\n");
+    let (chat, vcx) = cx.add_window_view(|_, cx| {
+        let mut chat = AgentChat::new(client, "t", None, cx);
+        chat._poll = gpui::Task::ready(());
+        chat.rows = vec![ChatRow::Assistant { key: "a".into(), text: table }];
+        chat.rows.extend((0..60).map(|i| ChatRow::User { key: format!("m{i}"), text: format!("more {i}"), from_client: true }));
+        chat
+    });
+    vcx.simulate_resize(size(px(700.0), px(600.0)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| chat.update(cx, |chat, cx| {
+        chat.scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }));
+    // How far the table and the chat are scrolled, and where the last cell is.
+    let scrolled = |vcx: &mut VisualTestContext| {
+        vcx.run_until_parked();
+        let table = vcx.debug_bounds("markdown-table").unwrap();
+        vcx.update(|_, cx| {
+            let chat = chat.read(cx);
+            let runs: Vec<_> = chat.shown.iter().filter(|(row, _)| *row == 0).map(|(_, run)| run.bounds()).collect();
+            (table.left() - runs[0].left(), chat.scroll.offset().y, *runs.last().unwrap(), table)
+        })
+    };
+    let wheel = |vcx: &mut VisualTestContext, at, x: f32, y: f32| {
+        let delta = gpui::ScrollDelta::Pixels(point(px(x), px(y)));
+        vcx.simulate_event(gpui::ScrollEvent { position: at, delta, ..Default::default() });
+    };
+
+    let (start, top, last, table) = scrolled(vcx);
+    assert_eq!(top, px(0.0));
+    assert!(table.right() < px(700.0) && last.left() > px(700.0), "{table:?} {last:?}");
+    wheel(vcx, table.center(), -100.0, 0.0);
+    let (x, y, ..) = scrolled(vcx);
+    assert_eq!((x - start, y), (px(100.0), px(0.0)), "sideways moves only the table");
+    wheel(vcx, table.center(), 0.0, -20.0);
+    let (x, y, ..) = scrolled(vcx);
+    assert_eq!((x - start, y), (px(100.0), px(-20.0)), "down moves only the chat");
+    wheel(vcx, table.center(), 0.0, 20.0);
+
+    // The bar, back to the start.
+    let (_, _, _, table) = scrolled(vcx);
+    let bar = point(table.left() + px(120.0), table.bottom() + px(5.0));
+    let to = bar - point(px(110.0), px(0.0));
+    vcx.simulate_mouse_down(bar, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    let (x, y, ..) = scrolled(vcx);
+    assert_eq!((x, y), (start, px(0.0)), "dragged back");
+    assert!(vcx.update(|_, cx| chat.read(cx).selection_ends()).is_none(), "the bar selects nothing");
+
+    // The last cell comes into view, and is selected there.
+    wheel(vcx, table.center(), -5000.0, 0.0);
+    let (_, _, last, table) = scrolled(vcx);
+    assert!(last.right() <= table.right(), "{last:?} in {table:?}");
+    let (from, to) = (point(last.left(), last.center().y), point(last.right(), last.center().y));
+    vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(vcx.update(|_, cx| chat.read(cx).selected_text()).as_deref(), Some("last"));
+}
+
 /// `/model opus` in a conversation, from Claude's question to its answer.
 #[gpui::test]
 fn a_model_switch_is_confirmed_in_the_chat(cx: &mut TestAppContext) {

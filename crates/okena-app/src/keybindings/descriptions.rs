@@ -425,7 +425,7 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
         "ZoomIn",
         ActionDescription {
             name: "Zoom In",
-            description: "Increase terminal font size",
+            description: "Make a terminal's font or a browser pane's page larger",
             category: "Terminal",
             factory: || Box::new(ZoomIn),
         },
@@ -434,7 +434,7 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
         "ZoomOut",
         ActionDescription {
             name: "Zoom Out",
-            description: "Decrease terminal font size",
+            description: "Make a terminal's font or a browser pane's page smaller",
             category: "Terminal",
             factory: || Box::new(ZoomOut),
         },
@@ -443,7 +443,7 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
         "ResetZoom",
         ActionDescription {
             name: "Reset Zoom",
-            description: "Reset terminal font size to default",
+            description: "Reset a terminal's font or a browser pane's page to its own size",
             category: "Terminal",
             factory: || Box::new(ResetZoom),
         },

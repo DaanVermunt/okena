@@ -226,6 +226,8 @@ export interface AgentLoop {
   waiting_on?: string;
   detail?: string;
   pr_url?: string;
+  /** What only a person can settle; there until the pull request shows it was. */
+  question?: string;
 }
 
 export interface AgentUsage {
