@@ -417,6 +417,10 @@ pub struct ApiClaudeSession {
     pub busy: Option<bool>,
     /// Prompts accepted from remote clients but not yet delivered.
     pub queued_prompts: u32,
+    /// Those of them that can still be changed, next one first
+    /// ([`ApiClaudeQueueChange`]). The rest were handed to the channel.
+    #[serde(default)]
+    pub queue: Vec<ApiClaudeQueuedPrompt>,
     /// Open dialogs, oldest first.
     pub dialogs: Vec<ApiClaudeDialog>,
     /// Subagents between their `SubagentStart` and `SubagentStop` hooks,
@@ -530,6 +534,33 @@ pub struct ApiClaudePromptRequest {
     /// Refuse (`409`) unless the pane runs this Claude session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_session_id: Option<String>,
+    /// While Claude is in a turn, keep the prompt in the session's `queue`,
+    /// where it can be edited and cancelled, rather than hand it to the
+    /// channel, or refuse it (`409`) for lack of hooks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_while_busy: bool,
+}
+
+/// A prompt waiting for Claude to finish its turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiClaudeQueuedPrompt {
+    pub id: String,
+    pub text: String,
+}
+
+/// What a client does with an [`ApiClaudeQueuedPrompt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApiClaudeQueueChange {
+    /// Replace its text. It keeps its place, and is no longer held.
+    Edit { text: String },
+    /// Take it out of the queue.
+    Cancel,
+    /// Someone is editing it: do not deliver it, nor those behind it, for the
+    /// next 10 seconds. Repeat to hold it longer.
+    Hold,
+    /// The edit was given up: deliver it as it is.
+    Release,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

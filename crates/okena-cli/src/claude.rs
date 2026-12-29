@@ -344,6 +344,7 @@ fn send_prompt(
     let request = ApiClaudePromptRequest {
         text,
         expect_session_id: expect_session_id.map(str::to_string),
+        hold_while_busy: false,
     };
     let body = api_post_json(
         &terminal_path(terminal_id, "/prompt"),
@@ -1270,6 +1271,7 @@ mod tests {
             channel_attached: false,
             busy: Some(true),
             queued_prompts: 2,
+            queue: Vec::new(),
             dialogs: vec![ApiClaudeDialog {
                 id: "d-1".into(),
                 tool_name: "Bash".into(),

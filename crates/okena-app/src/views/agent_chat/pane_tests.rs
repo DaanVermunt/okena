@@ -570,3 +570,125 @@ fn a_draft_waits_while_another_agent_shows(cx: &mut TestAppContext) {
     switch(vcx, "remote:c:one");
     assert_eq!(said(vcx), "is lost");
 }
+
+/// Two messages wait for Claude: the first is edited and the second cancelled,
+/// by their buttons, while another message is being written.
+#[gpui::test]
+fn queued_messages_are_edited_and_cancelled(cx: &mut TestAppContext) {
+    use std::io::{Read as _, Write as _};
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        let theme = cx.new(|_| AppTheme::new(ThemeMode::Dark, true));
+        cx.set_global(GlobalTheme(theme));
+        let settings = cx.new(|_| SettingsState::new(Default::default()));
+        cx.set_global(GlobalSettings(settings));
+        cx.set_global(okena_ui::tokens::GlobalUiFontSize(|_| 13.0));
+    });
+    let session = |queue: &[(&str, &str)], busy: bool| {
+        let queue: Vec<_> = queue.iter().map(|(id, text)| serde_json::json!({"id": id, "text": text})).collect();
+        serde_json::json!({
+            "terminal_id": "t", "has_transcript": false, "hooks_attached": false, "channel_attached": false,
+            "busy": busy, "queued_prompts": queue.len(), "queue": queue, "dialogs": [],
+        })
+    };
+    // The daemon: what it says of the session, and the changes it was sent.
+    let says = Arc::new(Mutex::new(session(&[("a", "first"), ("b", "second")], true)));
+    let changes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = daemon.local_addr().unwrap().port();
+    let (state, sent) = (says.clone(), changes.clone());
+    std::thread::spawn(move || {
+        for stream in daemon.incoming() {
+            let (mut stream, mut asked) = (stream.unwrap(), Vec::new());
+            let (head, body) = loop {
+                let mut some = [0; 4096];
+                let n = stream.read(&mut some).unwrap_or(0);
+                asked.extend_from_slice(&some[..n]);
+                let text = String::from_utf8_lossy(&asked).into_owned();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    if n == 0 { break Default::default() }
+                    continue;
+                };
+                let length = head.to_ascii_lowercase().split("content-length: ").nth(1)
+                    .and_then(|l| l.lines().next()?.trim().parse().ok()).unwrap_or(0);
+                if body.len() >= length || n == 0 {
+                    break (head.to_string(), body.to_string());
+                }
+            };
+            let mut reply = "{}".to_string();
+            if let Some(id) = head.split("/queue/").nth(1).and_then(|rest| rest.split(' ').next()) {
+                sent.lock().push(format!("{id} {body}"));
+            } else {
+                reply = state.lock().to_string();
+            }
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{reply}", reply.len());
+        }
+    });
+    let config = serde_json::json!({"id": "c", "name": "x", "host": "127.0.0.1", "port": port});
+    let client = RemoteActionClient::new(serde_json::from_value(config).unwrap(), String::new());
+    let (chat, vcx) = cx.add_window_view(|_, cx| AgentChat::new(client, "t", None, cx));
+    let until = |vcx: &mut VisualTestContext, what: &str, done: &dyn Fn(&AgentChat, &App) -> bool| {
+        for _ in 0..500 {
+            vcx.run_until_parked();
+            if vcx.update(|_, cx| done(chat.read(cx), cx)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("never: {what}");
+    };
+    let queued = |chat: &AgentChat| -> Vec<String> {
+        chat.session.iter().flat_map(|s| &s.queue).map(|p| p.text.clone()).collect()
+    };
+    let click = |vcx: &mut VisualTestContext, button: &'static str| {
+        vcx.run_until_parked();
+        let at = vcx.debug_bounds(button).unwrap_or_else(|| panic!("no {button}")).center();
+        vcx.simulate_click(at, Modifiers::default());
+    };
+    let boxed = |text: &'static str| move |chat: &AgentChat, cx: &App| chat.composer.read(cx).value(cx) == text;
+
+    until(vcx, "the queue shows", &|chat, _| queued(chat) == ["first", "second"]);
+    vcx.update(|window, cx| chat.read(cx).composer.clone().update(cx, |c, cx| c.focus(window, cx)));
+    vcx.simulate_input("half a thought");
+
+    // Escape leaves the message as it was, and brings back what was written.
+    click(vcx, "chat-queue-edit-a");
+    until(vcx, "in the box", &boxed("first"));
+    until(vcx, "held", &|_, _| changes.lock().iter().any(|c| c == r#"a {"action":"hold"}"#));
+    vcx.simulate_input(" nonsense");
+    vcx.simulate_keystrokes("escape");
+    until(vcx, "the draft is back", &boxed("half a thought"));
+    until(vcx, "let go", &|_, _| changes.lock().iter().any(|c| c == r#"a {"action":"release"}"#));
+
+    click(vcx, "chat-queue-edit-a");
+    until(vcx, "in the box", &boxed("first"));
+    vcx.simulate_input(", better");
+    *says.lock() = session(&[("a", "first, better"), ("b", "second")], true);
+    vcx.simulate_keystrokes("enter");
+    until(vcx, "saved", &|chat, _| chat.editing.is_none() && queued(chat) == ["first, better", "second"]);
+    assert!(changes.lock().iter().any(|c| c == r#"a {"action":"edit","text":"first, better"}"#));
+    until(vcx, "the draft is back", &boxed("half a thought"));
+
+    *says.lock() = session(&[("a", "first, better")], true);
+    click(vcx, "chat-queue-cancel-b");
+    until(vcx, "cancelled", &|chat, _| queued(chat) == ["first, better"]);
+    assert_eq!(changes.lock().last().unwrap(), r#"b {"action":"cancel"}"#);
+    assert!(vcx.update(|_, cx| chat.read(cx).pending.is_none()), "a cancelled message is not on its way");
+
+    // Claude gets the other: on its way until the transcript has it.
+    *says.lock() = session(&[], true);
+    vcx.update(|_, cx| chat.update(cx, |chat, cx| chat.poll_now(cx)));
+    until(vcx, "delivered", &|chat, _| chat.pending.as_ref().is_some_and(|p| p.text == "first, better"));
+
+    // Delivered while it was being edited: the text is kept, as a new message.
+    *says.lock() = session(&[("c", "third")], true);
+    vcx.update(|_, cx| chat.update(cx, |chat, cx| chat.poll_now(cx)));
+    until(vcx, "queued", &|chat, _| queued(chat) == ["third"]);
+    click(vcx, "chat-queue-edit-c");
+    until(vcx, "in the box", &boxed("third"));
+    *says.lock() = session(&[], true);
+    vcx.update(|_, cx| chat.update(cx, |chat, cx| chat.poll_now(cx)));
+    until(vcx, "the edit ends", &|chat, _| chat.editing.is_none() && chat.note.is_some());
+    assert!(vcx.update(|_, cx| boxed("third")(chat.read(cx), cx)));
+}

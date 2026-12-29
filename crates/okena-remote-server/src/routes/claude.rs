@@ -8,8 +8,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use okena_core::claude_remote::{
-    ApiClaudeDecision, ApiClaudePromptRequest, ApiClaudePromptResponse, ClaudeChannelPollResponse,
-    ClaudeHookRequest,
+    ApiClaudeDecision, ApiClaudePromptRequest, ApiClaudePromptResponse, ApiClaudeQueueChange,
+    ClaudeChannelPollResponse, ClaudeHookRequest,
 };
 use serde::Deserialize;
 
@@ -53,6 +53,10 @@ impl IntoResponse for ClaudeRemoteError {
             Self::DialogNotFound => (
                 StatusCode::NOT_FOUND,
                 "dialog is no longer open".to_string(),
+            ),
+            Self::QueuedPromptNotFound => (
+                StatusCode::NOT_FOUND,
+                "prompt is no longer queued".to_string(),
             ),
             Self::NoTranscript => (
                 StatusCode::NOT_FOUND,
@@ -169,13 +173,20 @@ pub async fn post_prompt(
 ) -> Result<Json<ApiClaudePromptResponse>, ClaudeRemoteError> {
     let delivery = state
         .claude_hub
-        .send_prompt(
-            &terminal_id,
-            request.text,
-            request.expect_session_id.as_deref(),
-        )
+        .deliver_prompt(&terminal_id, request)
         .await?;
     Ok(Json(ApiClaudePromptResponse { delivery }))
+}
+
+pub async fn post_queue_change(
+    State(state): State<AppState>,
+    Path((terminal_id, prompt_id)): Path<(String, String)>,
+    Json(change): Json<ApiClaudeQueueChange>,
+) -> Result<Json<serde_json::Value>, ClaudeRemoteError> {
+    state
+        .claude_hub
+        .change_queued(&terminal_id, &prompt_id, change)?;
+    Ok(Json(serde_json::json!({})))
 }
 
 pub async fn post_dialog_decision(
@@ -336,6 +347,7 @@ mod tests {
             ("GET", "/v1/claude/terminals/t1/transcript?cursor=0"),
             ("GET", "/v1/claude/terminals/t1/subagents"),
             ("POST", "/v1/claude/terminals/t1/prompt"),
+            ("POST", "/v1/claude/terminals/t1/queue/1"),
             ("POST", "/v1/claude/terminals/t1/dialogs/1"),
         ];
         for (method, uri) in calls {
@@ -433,6 +445,12 @@ mod tests {
                 r#"{"decision":"allow"}"#,
                 StatusCode::NOT_FOUND,
                 "dialog is no longer open",
+            ),
+            (
+                "/v1/claude/terminals/t1/queue/k3f9a2-7",
+                r#"{"action":"cancel"}"#,
+                StatusCode::NOT_FOUND,
+                "prompt is no longer queued",
             ),
             (
                 "/v1/claude/terminals/t1/prompt",
