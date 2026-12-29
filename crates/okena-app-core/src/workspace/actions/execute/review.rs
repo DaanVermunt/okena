@@ -168,6 +168,7 @@ mod tests {
             is_binary: false,
             lines_added: 2,
             lines_removed: 1,
+            fingerprint: None,
             hunks: vec![DiffHunk {
                 header: "@@ -10,2 +10,3 @@".into(),
                 old_start: 10,
@@ -194,6 +195,7 @@ mod tests {
             is_binary: true,
             lines_added: 0,
             lines_removed: 0,
+            fingerprint: None,
             hunks: Vec::new(),
         };
         let changed = changed_file(&file);

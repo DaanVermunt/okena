@@ -74,34 +74,45 @@ impl SendChunk {
 pub struct SendPayload {
     pub chunks: Vec<SendChunk>,
     pub note: Option<String>,
+    /// Review comments this payload carries. The host drops them from the
+    /// review once the text really reached a terminal.
+    pub review: Option<ReviewReceipt>,
+}
+
+/// Which stored review comments a payload was built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewReceipt {
+    /// Key of the project in the review store.
+    pub project: String,
+    pub comments: Vec<u64>,
 }
 
 impl SendPayload {
     pub fn code(blocks: Vec<CodeBlock>) -> Self {
         Self {
             chunks: blocks.into_iter().map(SendChunk::Code).collect(),
-            note: None,
+            ..Self::default()
         }
     }
 
     pub fn output(block: OutputBlock) -> Self {
         Self {
             chunks: vec![SendChunk::Output(block)],
-            note: None,
+            ..Self::default()
         }
     }
 
     pub fn text(text: String) -> Self {
         Self {
             chunks: vec![SendChunk::Text(text)],
-            note: None,
+            ..Self::default()
         }
     }
 
     pub fn path(path: PathBuf) -> Self {
         Self {
             chunks: vec![SendChunk::Path(path)],
-            note: None,
+            ..Self::default()
         }
     }
 

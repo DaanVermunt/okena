@@ -1,18 +1,25 @@
 //! Git diff viewer overlay.
 //!
-//! Provides a read-only view of git diffs with working/staged toggle,
-//! file tree sidebar, syntax highlighting, and selection support.
+//! Shows a comparison file by file and lets a person review it: step through
+//! the changes, mark files as viewed, and write comments that go to a terminal.
 
+mod comments;
+mod comments_render;
 mod composition;
 mod composition_render;
 mod context_menu;
+mod cursor;
 mod data;
+mod files;
+mod keys;
 mod line_render;
 mod nav;
 pub mod provider;
+mod refresh;
 mod render;
 mod scrollbar;
 mod search;
+mod search_all;
 mod selection_ops;
 mod side_by_side;
 mod syntax;
@@ -27,6 +34,7 @@ use okena_files::syntax::load_syntax_set;
 use okena_git::{CommitLogEntry, DiffFileEntry, DiffMode, FileDiff};
 use okena_ui::resizable_sidebar::ResizableSidebarState;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use syntect::parsing::SyntaxSet;
 
@@ -36,6 +44,7 @@ use types::{
 };
 
 // Re-export for use in settings (and use locally)
+pub use keys::{DIFF_ACTIONS, DiffAction};
 pub use render::is_builtin_diff_key;
 pub use types::DiffViewMode as DiffViewModeReexport;
 
@@ -60,6 +69,7 @@ type DiffSearchSig = (
     bool,
 );
 
+use crate::review_store::ReviewStore;
 use crate::settings::git_settings;
 
 /// Git diff viewer overlay.
@@ -157,6 +167,38 @@ pub struct DiffViewer {
     pub(super) search_sig: Option<DiffSearchSig>,
     /// What the comparison is made of, and the role filter over the file tree.
     pub(super) composition: composition::CompositionState,
+    /// The side the keyboard acts on.
+    pane: cursor::Pane,
+    /// Folder under the tree cursor; `None` means the open file.
+    pub(super) tree_folder: Option<String>,
+    cursor: cursor::DiffCursor,
+    /// Runs of changed rows of the open file.
+    pub(super) changes: Vec<Range<usize>>,
+    /// Where the cursor goes once the file being loaded is there.
+    pending_jump: Option<cursor::Jump>,
+    /// Short message in the footer, gone after a moment.
+    pub(super) notice: Option<SharedString>,
+    pub(super) notice_generation: u64,
+    pub(super) show_keys: bool,
+    file_filter: Option<files::FileFilter>,
+    search_all: Option<search_all::SearchAll>,
+    /// Viewed marks and unsent comments, shared by every diff.
+    pub(super) review: Entity<ReviewStore>,
+    /// Key of this project in the store.
+    pub(super) review_project: String,
+    comment_editor: Option<comments::CommentEditor>,
+    placed_comments: comments::PlacedComments,
+    /// Rows have different heights: wrapped lines or comments among them.
+    pub(super) variable_rows: bool,
+    /// The open file changed while a comment was being written.
+    pub(super) is_file_outdated: bool,
+    /// Window the viewer was last drawn in.
+    pub(super) window: Option<AnyWindowHandle>,
+    pub(super) refresh_task: Option<Task<()>>,
+    pub(super) refresh_generation: u64,
+    /// Counts loaded comparisons, unlike `request_generation`, which also
+    /// counts opened files.
+    pub(super) listing_generation: u64,
 }
 
 pub(super) struct BinaryDiffPreview {
@@ -215,6 +257,15 @@ impl DiffViewer {
             _ => DiffMode::WorkingTree,
         };
 
+        let review = ReviewStore::global(cx);
+        cx.observe(&review, |this, _, cx| {
+            this.place_comments(cx);
+            cx.notify();
+        })
+        .detach();
+        // Closing the diff keeps the comment being written.
+        cx.on_release(|this, cx| this.save_comment(cx)).detach();
+
         let mut viewer = Self {
             focus_handle,
             diff_mode: DiffMode::WorkingTree,
@@ -272,6 +323,31 @@ impl DiffViewer {
             search: None,
             search_sig: None,
             composition: composition::CompositionState::default(),
+            // Opened for one file: start in its code.
+            pane: if select_file.is_some() {
+                cursor::Pane::Diff
+            } else {
+                cursor::Pane::Tree
+            },
+            tree_folder: None,
+            cursor: cursor::DiffCursor::default(),
+            changes: Vec::new(),
+            pending_jump: None,
+            notice: None,
+            notice_generation: 0,
+            show_keys: false,
+            file_filter: None,
+            search_all: None,
+            review,
+            review_project: provider.review_key(),
+            comment_editor: None,
+            placed_comments: comments::PlacedComments::default(),
+            variable_rows: gs.diff_wrap_lines,
+            is_file_outdated: false,
+            window: None,
+            refresh_task: None,
+            refresh_generation: 0,
+            listing_generation: 0,
         };
 
         if !provider.is_git_repo() {
@@ -302,7 +378,7 @@ impl DiffViewer {
         font_size: f32,
         font_family: SharedString,
         is_dark: bool,
-        cx: &App,
+        cx: &mut App,
     ) {
         self.file_font_size = font_size;
         self.file_font = okena_ui::tokens::file_font_for_family(font_family, cx);
@@ -310,6 +386,7 @@ impl DiffViewer {
             self.is_dark = is_dark;
             self.rehighlight_current_file();
             self.update_side_by_side_cache();
+            self.rows_changed(cx);
         }
     }
 
@@ -373,6 +450,7 @@ mod tests {
             is_binary: false,
             lines_added: 1,
             lines_removed: 1,
+            fingerprint: None,
         };
 
         let target = DiffViewer::file_target(&file, &DiffMode::Commit("abc123".to_string()))
@@ -389,6 +467,7 @@ mod tests {
             is_binary: false,
             lines_added: 0,
             lines_removed: 1,
+            fingerprint: None,
         };
 
         let target = DiffViewer::file_target(&file, &DiffMode::Commit("abc123".to_string()))
@@ -408,6 +487,7 @@ mod tests {
             is_binary: false,
             lines_added: 0,
             lines_removed: 1,
+            fingerprint: None,
         };
 
         let target = DiffViewer::file_target(

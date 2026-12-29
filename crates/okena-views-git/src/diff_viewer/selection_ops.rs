@@ -31,7 +31,7 @@ impl DiffViewer {
 
     /// Expand all hidden context lines at the given item index.
     pub(super) fn expand_context(&mut self, item_index: usize, cx: &mut Context<Self>) {
-        let file = match self.current_file.as_mut() {
+        let file = match self.current_file.as_ref() {
             Some(f) => f,
             None => return,
         };
@@ -51,6 +51,7 @@ impl DiffViewer {
 
         self.selection.clear();
         self.selection_side = None;
+        let place = self.place_in_rows();
 
         let old_lines: Vec<&str> = self
             .current_file_old_content
@@ -107,6 +108,8 @@ impl DiffViewer {
 
         self.max_line_chars = Self::calc_max_line_chars(file);
         self.update_side_by_side_cache();
+        self.rows_changed(cx);
+        self.return_to(place);
         cx.notify();
     }
 

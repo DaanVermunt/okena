@@ -74,6 +74,11 @@ pub struct FileDiff {
     pub lines_added: usize,
     /// Number of lines removed.
     pub lines_removed: usize,
+    /// Blob ids of both sides (`old..new`), so a client can tell whether the
+    /// file changed since it last looked. `None` when git compares no content
+    /// (a pure rename, a mode change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 impl FileDiff {
@@ -99,6 +104,11 @@ pub struct DiffFileEntry {
     pub lines_added: usize,
     /// Number of lines removed.
     pub lines_removed: usize,
+    /// Blob ids of both sides (`old..new`), so a client can tell whether the
+    /// file changed since it last looked. `None` when git compares no content
+    /// (a pure rename, a mode change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 impl DiffFileEntry {
@@ -119,6 +129,7 @@ impl From<&FileDiff> for DiffFileEntry {
             is_binary: file.is_binary,
             lines_added: file.lines_added,
             lines_removed: file.lines_removed,
+            fingerprint: file.fingerprint.clone(),
         }
     }
 }
@@ -283,6 +294,7 @@ pub fn parse_unified_diff(output: &str) -> DiffResult {
                 is_binary: false,
                 lines_added: 0,
                 lines_removed: 0,
+                fingerprint: None,
             });
             continue;
         }
@@ -309,6 +321,12 @@ pub fn parse_unified_diff(output: &str) -> DiffResult {
             .or_else(|| line.strip_prefix("copy to "))
         {
             file.new_path = decode_git_path(new);
+            continue;
+        }
+
+        // `index <old>..<new> [<mode>]`: the blob ids of both sides.
+        if let Some(ids) = line.strip_prefix("index ") {
+            file.fingerprint = ids.split_whitespace().next().map(str::to_string);
             continue;
         }
 
@@ -732,6 +750,8 @@ fn run_diff(
     // relative to the project subdir instead of the worktree root, silently
     // moving the base the whole path contract rests on. Pin it.
     args.push("--no-relative");
+    // Fingerprints must not change because git picked a longer abbreviation.
+    args.push("--full-index");
 
     // Add -w flag to ignore whitespace changes
     if ignore_whitespace {
@@ -785,8 +805,9 @@ fn get_untracked_files(path: &Path) -> Vec<String> {
 /// Create a FileDiff for an untracked file (shows entire file as added).
 fn create_untracked_file_diff(repo_path: &Path, file_path: &str) -> Option<FileDiff> {
     // Check if it's a binary file (simple heuristic)
-    let content = match read_repo_file(repo_path, file_path) {
+    let (content, fingerprint) = match read_repo_file(repo_path, file_path) {
         Ok(bytes) => {
+            let fingerprint = untracked_fingerprint(&bytes);
             // Check for binary content (null bytes in first 8KB)
             if bytes.iter().take(8192).any(|&b| b == 0) {
                 return Some(FileDiff {
@@ -796,9 +817,10 @@ fn create_untracked_file_diff(repo_path: &Path, file_path: &str) -> Option<FileD
                     is_binary: true,
                     lines_added: 0,
                     lines_removed: 0,
+                    fingerprint,
                 });
             }
-            String::from_utf8_lossy(&bytes).to_string()
+            (String::from_utf8_lossy(&bytes).to_string(), fingerprint)
         }
         Err(_) => return None,
     };
@@ -840,7 +862,15 @@ fn create_untracked_file_diff(repo_path: &Path, file_path: &str) -> Option<FileD
         is_binary: false,
         lines_added: line_count,
         lines_removed: 0,
+        fingerprint,
     })
+}
+
+/// The fingerprint git itself prints for a new file, so staging an untracked
+/// file does not make it look changed.
+fn untracked_fingerprint(bytes: &[u8]) -> Option<String> {
+    let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes).ok()?;
+    Some(format!("{}..{id}", gix::hash::Kind::Sha1.null()))
 }
 
 // Shared cache for is_git_repo / batch_is_git_repo
@@ -1408,6 +1438,7 @@ diff --git a/b.rs b/b.rs
             is_binary: false,
             lines_added: 0,
             lines_removed: 0,
+            fingerprint: None,
         };
         assert_eq!(file.display_name(), "new.rs");
 
@@ -1418,6 +1449,7 @@ diff --git a/b.rs b/b.rs
             is_binary: false,
             lines_added: 0,
             lines_removed: 0,
+            fingerprint: None,
         };
         assert_eq!(deleted.display_name(), "old.rs");
 
@@ -1428,6 +1460,7 @@ diff --git a/b.rs b/b.rs
             is_binary: false,
             lines_added: 0,
             lines_removed: 0,
+            fingerprint: None,
         };
         assert_eq!(unknown.display_name(), "unknown");
     }
@@ -2052,5 +2085,34 @@ diff --git a/b.rs b/b.rs
         let file = get_file_diff(&repo, DiffMode::WorkingTree, false, None, Some("clean.txt"))
             .expect("file diff");
         assert!(file.is_none(), "a tracked, unchanged file is not untracked");
+    }
+
+    #[test]
+    fn a_file_keeps_its_fingerprint_until_its_content_changes() {
+        use crate::repository::test_support::{git_in, init_temp_repo};
+
+        let (_tmp, repo) = init_temp_repo();
+        let fingerprint = |mode: DiffMode, path: &str| {
+            get_diff(&repo, mode)
+                .expect("diff")
+                .files
+                .iter()
+                .find(|file| file.new_path.as_deref() == Some(path))
+                .and_then(|file| file.fingerprint.clone())
+                .expect("fingerprint")
+        };
+
+        // Staging a new file does not change what is in it.
+        std::fs::write(repo.join("new.txt"), "one\n").unwrap();
+        let untracked = fingerprint(DiffMode::WorkingTree, "new.txt");
+        git_in(&repo, &["add", "new.txt"]);
+        assert_eq!(fingerprint(DiffMode::Staged, "new.txt"), untracked);
+
+        git_in(&repo, &["commit", "-m", "add new.txt"]);
+        std::fs::write(repo.join("new.txt"), "two\n").unwrap();
+        let first = fingerprint(DiffMode::WorkingTree, "new.txt");
+        assert_eq!(fingerprint(DiffMode::WorkingTree, "new.txt"), first);
+        std::fs::write(repo.join("new.txt"), "three\n").unwrap();
+        assert_ne!(fingerprint(DiffMode::WorkingTree, "new.txt"), first);
     }
 }

@@ -224,8 +224,10 @@ impl DiffViewer {
         range
             .filter_map(|i| {
                 self.side_by_side_lines.get(i).map(|line| {
-                    self.render_side_by_side_line(i, line, t, cx)
-                        .into_any_element()
+                    let row = self
+                        .render_side_by_side_line(i, line, t, cx)
+                        .into_any_element();
+                    self.decorate_row(i, row, t, cx)
                 })
             })
             .collect()
@@ -299,7 +301,7 @@ impl DiffViewer {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let char_width = self.char_width();
-        let num_col_width = (self.line_num_width as f32) * char_width + 8.0;
+        let num_col_width = (self.line_num_width as f32) * char_width + 12.0;
 
         let side_label = match side {
             SideBySideSide::Left => "left",
@@ -364,6 +366,7 @@ impl DiffViewer {
                                 .index_for_position(event.position)
                                 .unwrap_or_else(|ix| ix)
                                 .min(sbs_line_len);
+                            this.click_row(sbs_line_index, cx);
                             if event.click_count >= 3 {
                                 this.selection.start = Some((sbs_line_index, 0));
                                 this.selection.end = Some((sbs_line_index, sbs_line_len));

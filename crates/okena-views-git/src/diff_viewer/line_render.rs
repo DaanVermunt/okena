@@ -300,6 +300,7 @@ impl DiffViewer {
                         .index_for_position(event.position)
                         .unwrap_or_else(|ix| ix)
                         .min(line_len);
+                    this.click_row(line_index, cx);
                     if event.click_count >= 3 {
                         this.selection.start = Some((line_index, 0));
                         this.selection.end = Some((line_index, line_len));
@@ -404,13 +405,16 @@ impl DiffViewer {
 
         range
             .filter_map(|i| {
-                file.items.get(i).map(|item| match item {
-                    DisplayItem::Line(line) => self
-                        .render_line(i, line, t, gutter_width, cx)
-                        .into_any_element(),
-                    DisplayItem::Expander(expander) => self
-                        .render_expander_row(i, expander, t, cx)
-                        .into_any_element(),
+                file.items.get(i).map(|item| {
+                    let row = match item {
+                        DisplayItem::Line(line) => self
+                            .render_line(i, line, t, gutter_width, cx)
+                            .into_any_element(),
+                        DisplayItem::Expander(expander) => self
+                            .render_expander_row(i, expander, t, cx)
+                            .into_any_element(),
+                    };
+                    self.decorate_row(i, row, t, cx)
                 })
             })
             .collect()

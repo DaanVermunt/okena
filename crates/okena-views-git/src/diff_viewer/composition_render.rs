@@ -181,7 +181,7 @@ impl DiffViewer {
             .tooltip(move |window, cx| Tooltip::new(row.detail.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.composition.toggle(role);
-                this.apply_role_filter(cx);
+                this.apply_file_filters(cx);
             }))
             .child(
                 div()
@@ -234,7 +234,7 @@ impl DiffViewer {
                         .hover(|element| element.text_color(rgb(t.text_primary)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.composition.clear_filter();
-                            this.apply_role_filter(cx);
+                            this.apply_file_filters(cx);
                         }))
                         .child("show all"),
                 )

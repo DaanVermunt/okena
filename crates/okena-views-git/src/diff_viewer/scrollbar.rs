@@ -8,7 +8,7 @@ impl DiffViewer {
     /// Get scrollbar geometry if scrollable.
     /// Returns (viewport_height, content_height, thumb_y, thumb_height).
     pub(super) fn get_scrollbar_geometry(&self) -> Option<(f32, f32, f32, f32)> {
-        let (viewport_height, content_height) = if self.wrap_lines {
+        let (viewport_height, content_height) = if self.uses_variable_list() {
             let viewport = self.wrapped_list.viewport_bounds().size.height;
             let scrollable = self.wrapped_list.max_offset_for_scrollbar().y;
             (f32::from(viewport), f32::from(viewport + scrollable))
@@ -37,7 +37,7 @@ impl DiffViewer {
     }
 
     fn vertical_scroll_y(&self) -> f32 {
-        let offset = if self.wrap_lines {
+        let offset = if self.uses_variable_list() {
             self.wrapped_list.scroll_px_offset_for_scrollbar()
         } else {
             self.scroll_handle.0.borrow().base_handle.offset()
@@ -47,7 +47,7 @@ impl DiffViewer {
 
     /// Start scrollbar drag.
     pub(super) fn start_scrollbar_drag(&mut self, y: f32, cx: &mut Context<Self>) {
-        if self.wrap_lines {
+        if self.uses_variable_list() {
             self.wrapped_list.scrollbar_drag_started();
         }
         let scroll_y = self.vertical_scroll_y();
@@ -82,7 +82,7 @@ impl DiffViewer {
         let new_scroll = (drag.start_scroll_y + delta_scroll).clamp(0.0, scrollable_content);
 
         let offset = point(px(0.0), px(-new_scroll));
-        if self.wrap_lines {
+        if self.uses_variable_list() {
             self.wrapped_list.set_offset_from_scrollbar(offset);
         } else {
             self.scroll_handle.0.borrow().base_handle.set_offset(offset);
@@ -93,7 +93,7 @@ impl DiffViewer {
 
     /// End scrollbar drag.
     pub(super) fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
-        if self.wrap_lines {
+        if self.uses_variable_list() {
             self.wrapped_list.scrollbar_drag_ended();
         }
         self.scrollbar_drag = None;
@@ -135,8 +135,15 @@ impl DiffViewer {
         }
     }
 
-    /// Get the viewport width from the scroll handle, or use cached value.
+    /// Get the viewport width from the list on screen, or use cached value.
     pub(super) fn viewport_width(&mut self) -> f32 {
+        if self.uses_variable_list() {
+            let width = f32::from(self.wrapped_list.viewport_bounds().size.width);
+            if width > 0.0 {
+                self.diff_pane_width = width;
+            }
+            return self.diff_pane_width;
+        }
         let state = self.scroll_handle.0.borrow();
         if let Some(item_size) = &state.last_item_size {
             let w = f32::from(item_size.item.width);

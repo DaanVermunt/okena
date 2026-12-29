@@ -663,7 +663,8 @@ Bindings without a `context` are global. Adding a context limits the binding to 
 - `"SearchBar"` -- only when the search bar has focus
 - `"Sidebar"` -- only when the sidebar has focus
 - `"!TerminalPane"` -- everywhere except inside a terminal pane (how `FocusIslandSearch` shares `Cmd+F` with the terminal's `Search`)
-- `"DiffViewer"` -- only when Git Diff has focus. Git Diff reserves its own navigation keys (Tab, arrows, `[`, `]`, Cmd/Ctrl+F, Cmd/Ctrl+C, Cmd/Ctrl+A); the shortcut recorder refuses them for bindings in this context and for global bindings of the Git Diff actions below
+- `"DiffViewer"` -- only when Git Diff has focus. Git Diff reserves Cmd/Ctrl+F, Cmd/Ctrl+C and Cmd/Ctrl+A; the shortcut recorder refuses them for bindings in this context and for global bindings of the Git Diff actions below
+- `"DiffViewer && !SimpleInput"` -- as above, but not while typing in one of its text fields. Use it for plain letters
 
 ### Example: Custom Bindings
 
@@ -766,9 +767,13 @@ Set `enabled` to `false` to disable a specific binding without removing it:
 | `FocusLeft/Right/Up/Down` | `Cmd+Alt+Arrow` | Directional focus navigation |
 | `ToggleFullscreen` | `Shift+Escape` (in terminal) | Toggle terminal fullscreen |
 | `TogglePaneSwitcher` | `` Cmd+` `` / `` Ctrl+` `` | Quick pane switcher |
+| `ShowDiffViewer` | `Cmd+Shift+G` / `Ctrl+Shift+G` | Open or close the uncommitted changes |
+| `ReviewChanges` | `Cmd+Shift+R` / `Ctrl+Shift+R` | Open or close the diff against the base branch |
 | `ToggleDiffLineWrap` | `Option+Z` / `Alt+Z` (in Git Diff) | Wrap long lines in Git Diff |
 | `ToggleDiffIgnoreWhitespace` | `W` (in Git Diff) | Ignore whitespace changes in Git Diff |
 | `ToggleDiffViewMode` | `S` (in Git Diff) | Switch Git Diff between Unified and Split |
+
+The other keys of Git Diff are listed in [git-diff.md](git-diff.md#keys).
 
 Okena warns on startup if it detects conflicting keybindings (same keystroke and context assigned to different actions).
 

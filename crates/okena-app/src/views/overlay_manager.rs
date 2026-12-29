@@ -2767,6 +2767,33 @@ impl OverlayManager {
         self.open_project_inspector_modal(inspector, cx);
     }
 
+    /// Close the diff of `project_id` if it is the one on screen. Returns
+    /// whether it was.
+    pub fn close_diff(
+        &mut self,
+        project_id: &str,
+        against_base: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_modal::<ProjectInspector>() {
+            return false;
+        }
+        self.active_project_inspector
+            .clone()
+            .is_some_and(|inspector| {
+                inspector.update(cx, |inspector, cx| {
+                    inspector.close_diff(project_id, against_base, cx)
+                })
+            })
+    }
+
+    /// Close the diff or file on screen, whatever it shows.
+    pub fn close_project_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal::<ProjectInspector>() {
+            self.close_modal(cx);
+        }
+    }
+
     fn project_inspector(
         &mut self,
         context: ProjectInspectorContext,

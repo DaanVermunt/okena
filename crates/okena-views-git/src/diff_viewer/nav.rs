@@ -3,6 +3,7 @@
 
 use super::DiffViewer;
 use super::DiffViewerEvent;
+use super::cursor::{DiffCursor, Jump};
 use super::side_by_side;
 use crate::settings::{git_settings, set_git_settings};
 
@@ -129,19 +130,20 @@ impl DiffViewer {
             return;
         }
         let new_mode = self.diff_mode.toggle();
-        self.load_diff_async(new_mode, None, cx);
+        self.load_diff_async(new_mode, self.open_path(), cx);
     }
 
     pub(super) fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
-        let top_row = self.wrapped_list.logical_scroll_top().item_ix;
+        let place = self.stay_here();
         let shown_mode = self.effective_view_mode();
         self.view_mode = self.view_mode.toggle();
-        self.selection.clear();
-        self.selection_side = None;
+        self.clear_text_selection();
         self.update_side_by_side_cache();
-        // Rows differ between layouts, so measured heights are stale even when the count matches.
         if self.effective_view_mode() != shown_mode {
-            self.reset_wrapped_list(self.row_count(), row_top(top_row));
+            // Rows differ between layouts, so measured heights are stale even when the count matches.
+            self.wrapped_list.reset(self.row_count());
+            self.rows_changed(cx);
+            self.apply_jump(place, cx);
         }
         // Persist through ExtensionSettingsStore
         let mut gs = git_settings(cx);
@@ -156,17 +158,13 @@ impl DiffViewer {
     }
 
     pub(super) fn toggle_line_wrap(&mut self, cx: &mut Context<Self>) {
-        if self.wrap_lines {
-            self.scroll_handle.scroll_to_item(
-                self.wrapped_list.logical_scroll_top().item_ix,
-                ScrollStrategy::Top,
-            );
-        } else {
-            let offset_y = f32::from(self.scroll_handle.0.borrow().base_handle.offset().y);
-            let top_row = first_visible_row(offset_y, self.line_height());
-            self.reset_wrapped_list(self.row_count(), row_top(top_row));
-        }
         self.wrap_lines = !self.wrap_lines;
+        let was_variable = self.uses_variable_list();
+        self.sync_list_kind();
+        if was_variable && self.uses_variable_list() {
+            // Comments keep the list, but its rows get another height.
+            self.wrapped_list.remeasure();
+        }
         self.scroll_x = 0.0;
         self.scrollbar_drag = None;
         self.h_scrollbar_drag = None;
@@ -202,7 +200,7 @@ impl DiffViewer {
     pub(super) fn toggle_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
         self.ignore_whitespace = !self.ignore_whitespace;
         let mode = self.diff_mode.clone();
-        self.load_diff_async(mode, None, cx);
+        self.load_diff_async(mode, self.open_path(), cx);
         // Persist through ExtensionSettingsStore
         let mut gs = git_settings(cx);
         gs.diff_ignore_whitespace = self.ignore_whitespace;
@@ -221,15 +219,61 @@ impl DiffViewer {
         }
     }
 
+    /// Path of the open file, to select it again in another listing.
+    pub(super) fn open_path(&self) -> Option<String> {
+        self.file_stats
+            .get(self.selected_file_index)
+            .map(|file| file.path.clone())
+    }
+
+    /// Put the tree cursor on a file, opening it unless it already is.
     pub(super) fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.tree_folder = None;
+        if index == self.selected_file_index && self.current_file.is_some() {
+            cx.notify();
+            return;
+        }
+        self.open_file(index, Jump::FirstChange, cx);
+    }
+
+    /// Open a file with the cursor where `jump` says.
+    pub(super) fn open_file(&mut self, index: usize, jump: Jump, cx: &mut Context<Self>) {
         if index >= self.file_stats.len() {
             return;
         }
-        if index == self.selected_file_index && self.current_file.is_some() {
+        self.tree_folder = None;
+        if index == self.selected_file_index
+            && self.current_file.is_some()
+            && self.pending_jump.is_none()
+        {
+            self.clear_text_selection();
+            self.apply_jump(jump, cx);
             return;
         }
+        self.save_comment(cx);
+        self.expand_ancestors(index);
+        self.selected_file_index = index;
+        self.clear_text_selection();
+        self.scroll_x = 0.0;
+        self.current_file = None;
+        self.side_by_side_lines.clear();
+        self.cursor = DiffCursor::default();
+        self.is_file_outdated = false;
+        self.rows_changed(cx);
+        self.pending_jump = Some(jump);
+
+        self.process_current_file_async(cx);
+        self.reveal_tree_cursor();
+        cx.notify();
+    }
+
+    /// Open every folder above a file.
+    pub(super) fn expand_ancestors(&mut self, index: usize) {
+        let Some(file) = self.file_stats.get(index) else {
+            return;
+        };
         let mut ancestor = String::new();
-        let mut components = self.file_stats[index].path.split(['/', '\\']).peekable();
+        let mut components = file.path.split(['/', '\\']).peekable();
         while let Some(component) = components.next() {
             if components.peek().is_none() {
                 break;
@@ -240,15 +284,6 @@ impl DiffViewer {
             ancestor.push_str(component);
             self.expanded_folders.insert(ancestor.clone());
         }
-        self.selected_file_index = index;
-        self.selection.clear();
-        self.selection_side = None;
-        self.scroll_x = 0.0;
-        self.current_file = None;
-        self.side_by_side_lines.clear();
-
-        self.process_current_file_async(cx);
-        cx.notify();
     }
 
     fn navigate_file_tree(
@@ -270,14 +305,7 @@ impl DiffViewer {
     }
 
     pub(super) fn file_navigation_position(&self) -> Option<(usize, usize)> {
-        let files: Vec<usize> = self
-            .file_tree_rows(true)
-            .into_iter()
-            .filter_map(|row| match row {
-                FileTreeRow::File { item, .. } => Some(item),
-                FileTreeRow::Folder { .. } | FileTreeRow::Loading { .. } => None,
-            })
-            .collect();
+        let files = self.files_in_tree_order();
         let position = files
             .iter()
             .position(|index| *index == self.selected_file_index)?;
@@ -292,15 +320,18 @@ impl DiffViewer {
         self.navigate_file_tree(FileTreeNavigationDirection::Next, cx);
     }
 
-    pub(super) fn close(&self, cx: &mut Context<Self>) {
+    /// Close the diff, keeping a comment that is being written.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.save_comment(cx);
         cx.emit(DiffViewerEvent::Close);
     }
 
-    pub(super) fn back(&self, cx: &mut Context<Self>) {
+    pub(super) fn back(&mut self, cx: &mut Context<Self>) {
+        self.save_comment(cx);
         cx.emit(DiffViewerEvent::Back);
     }
 
-    pub(super) fn back_or_close(&self, cx: &mut Context<Self>) {
+    pub(super) fn back_or_close(&mut self, cx: &mut Context<Self>) {
         if self.can_go_back {
             self.back(cx);
         } else {
@@ -326,7 +357,13 @@ impl DiffViewer {
         cx.emit(DiffViewerEvent::Detach);
     }
 
-    pub(super) fn is_uncommitted(&self) -> bool {
+    /// Whether this is a diff against a base branch.
+    pub fn is_against_base(&self) -> bool {
+        matches!(self.diff_mode, DiffMode::BranchCompare { .. })
+    }
+
+    /// Whether this diff shows changes not committed yet.
+    pub fn is_uncommitted(&self) -> bool {
         matches!(self.diff_mode, DiffMode::WorkingTree | DiffMode::Staged)
     }
 
@@ -426,7 +463,7 @@ impl DiffViewer {
     }
 }
 
-fn row_top(item_ix: usize) -> ListOffset {
+pub(super) fn row_top(item_ix: usize) -> ListOffset {
     ListOffset {
         item_ix,
         offset_in_item: px(0.0),
@@ -434,7 +471,7 @@ fn row_top(item_ix: usize) -> ListOffset {
 }
 
 /// Row at the top of a uniform-height list scrolled to `offset_y` (zero or negative).
-fn first_visible_row(offset_y: f32, row_height: f32) -> usize {
+pub(super) fn first_visible_row(offset_y: f32, row_height: f32) -> usize {
     if row_height <= 0.0 {
         return 0;
     }

@@ -31,6 +31,8 @@ impl DiffListing {
 /// Provides git data from either local git commands or a remote server.
 pub trait GitProvider: Send + Sync + 'static {
     fn is_git_repo(&self) -> bool;
+    /// Key under which viewed marks and comments of this project are kept.
+    fn review_key(&self) -> String;
     /// True for providers that perform mutations on the local filesystem.
     /// Used by UI to gate destructive actions (e.g. branch switching is
     /// disabled when this is false).
@@ -42,6 +44,8 @@ pub trait GitProvider: Send + Sync + 'static {
         mode: DiffMode,
         ignore_whitespace: bool,
     ) -> Result<DiffListing, String>;
+    /// The whole comparison with every hunk.
+    fn get_diff(&self, mode: DiffMode, ignore_whitespace: bool) -> Result<DiffResult, String>;
     /// `None` when the file no longer differs.
     fn get_file_diff(
         &self,
@@ -174,6 +178,19 @@ impl GitProvider for RemoteGitProvider {
         true
     }
 
+    fn review_key(&self) -> String {
+        self.project_id.clone()
+    }
+
+    fn get_diff(&self, mode: DiffMode, ignore_whitespace: bool) -> Result<DiffResult, String> {
+        let action = okena_core::api::ActionRequest::GitDiff {
+            project_id: self.project_id.clone(),
+            mode,
+            ignore_whitespace,
+        };
+        self.post_json(action, "diff")
+    }
+
     fn get_diff_files(
         &self,
         mode: DiffMode,
@@ -186,14 +203,9 @@ impl GitProvider for RemoteGitProvider {
         };
         match self.post_json(action, "diff files") {
             Ok(files) => Ok(DiffListing::Files(files)),
-            Err(error) if is_unknown_action(&error, "git_diff_files") => {
-                let action = okena_core::api::ActionRequest::GitDiff {
-                    project_id: self.project_id.clone(),
-                    mode,
-                    ignore_whitespace,
-                };
-                self.post_json(action, "diff").map(DiffListing::Full)
-            }
+            Err(error) if is_unknown_action(&error, "git_diff_files") => self
+                .get_diff(mode, ignore_whitespace)
+                .map(DiffListing::Full),
             Err(error) => Err(error),
         }
     }

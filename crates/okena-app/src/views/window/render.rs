@@ -2064,99 +2064,13 @@ impl Render for WindowView {
                     overlay_manager.update(cx, |om, cx| om.toggle_project_switcher(cx));
                 }
             }))
-            // Handle show diff viewer action (from keybinding or command palette - no path data)
+            // The same key opens and closes a diff. Reviewing falls back to the
+            // uncommitted changes when there is no base to compare with.
             .on_action(cx.listener(|this, _: &ShowDiffViewer, _window, cx| {
-                let fm = this.focus_manager.read(cx);
-                let ws = this.workspace.read(cx);
-                let project_id = fm
-                    .focused_terminal_state()
-                    .map(|f| f.project_id.clone())
-                    .or_else(|| {
-                        ws.visible_projects(
-                            this.window_id,
-                            fm.focused_project_id(),
-                            fm.is_focus_individual(),
-                        )
-                        .first()
-                        .map(|p| p.id.clone())
-                    });
-
-                if let Some(project_id) = project_id {
-                    this.request_broker.update(cx, |broker, cx| {
-                        broker.push_overlay_request(
-                            OverlayRequest::Project(ProjectOverlay {
-                                project_id,
-                                kind: ProjectOverlayKind::DiffViewer {
-                                    file: None,
-                                    mode: None,
-                                    commit_message: None,
-                                    commits: None,
-                                    commit_index: None,
-                                },
-                            }),
-                            cx,
-                        );
-                    });
-                }
+                this.toggle_diff(false, cx);
             }))
-            // Review the focused project's branch against its base (three-dot
-            // BranchCompare). Falls back to the working-tree diff when there's
-            // no resolvable base (on the default branch) or for remote projects.
             .on_action(cx.listener(|this, _: &ReviewChanges, _window, cx| {
-                let target = {
-                    let fm = this.focus_manager.read(cx);
-                    let ws = this.workspace.read(cx);
-                    let project_id = fm
-                        .focused_terminal_state()
-                        .map(|f| f.project_id.clone())
-                        .or_else(|| {
-                            ws.visible_projects(
-                                this.window_id,
-                                fm.focused_project_id(),
-                                fm.is_focus_individual(),
-                            )
-                            .first()
-                            .map(|p| p.id.clone())
-                        });
-                    project_id.and_then(|pid| {
-                        let review_base = ws
-                            .remote_snapshot(&pid)
-                            .and_then(|s| s.git_status.as_ref())
-                            .and_then(|g| g.review_base.clone());
-                        ws.projects()
-                            .iter()
-                            .any(|p| p.id == pid)
-                            .then_some((pid, review_base))
-                    })
-                };
-
-                let Some((project_id, review_base)) = target else {
-                    return;
-                };
-
-                // The base comes over the wire (`ApiGitStatus.review_base`) —
-                // the daemon owns the repo, and on a genuinely remote one the
-                // path isn't on this machine to resolve against anyway.
-                let mode = review_base.map(|base| crate::git::DiffMode::BranchCompare {
-                    base,
-                    head: "HEAD".to_string(),
-                });
-
-                this.request_broker.update(cx, |broker, cx| {
-                    broker.push_overlay_request(
-                        OverlayRequest::Project(ProjectOverlay {
-                            project_id,
-                            kind: ProjectOverlayKind::DiffViewer {
-                                file: None,
-                                mode,
-                                commit_message: None,
-                                commits: None,
-                                commit_index: None,
-                            },
-                        }),
-                        cx,
-                    );
-                });
+                this.toggle_diff(true, cx);
             }))
             // Title bar at the top (with window controls)
             // On macOS fullscreen: hide title bar completely (traffic lights auto-hide)

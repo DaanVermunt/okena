@@ -124,6 +124,17 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
             factory: || Box::new(super::ToggleDiffViewMode),
         },
     );
+    for action in okena_views_git::diff_viewer::DIFF_ACTIONS {
+        map.insert(
+            action.id,
+            ActionDescription {
+                name: action.name,
+                description: action.description,
+                category: "Git",
+                factory: action.factory,
+            },
+        );
+    }
     // Global actions
     map.insert(
         "Quit",
@@ -684,7 +695,7 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
         "ShowDiffViewer",
         ActionDescription {
             name: "Show Git Diff",
-            description: "View git diff for the current project",
+            description: "Open or close the uncommitted changes of the current project",
             category: "Git",
             factory: || Box::new(ShowDiffViewer),
         },
@@ -693,7 +704,7 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
         "ReviewChanges",
         ActionDescription {
             name: "Review Changes vs Base",
-            description: "Diff the current branch against its base (e.g. origin/main)",
+            description: "Open or close the diff of the current branch against its base (e.g. origin/main)",
             category: "Git",
             factory: || Box::new(ReviewChanges),
         },

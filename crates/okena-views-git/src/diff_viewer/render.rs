@@ -1,9 +1,13 @@
 //! Render trait impl and helper methods for the diff viewer.
 
+use super::cursor::{Pane, is_inside};
 use super::types::DiffViewMode;
 use super::{Cancel, DiffViewer};
 use crate::{
-    DIFF_VIEWER_KEY_CONTEXT, ToggleDiffIgnoreWhitespace, ToggleDiffLineWrap, ToggleDiffViewMode,
+    DIFF_VIEWER_KEY_CONTEXT, DiffComment, DiffFilterFiles, DiffMoveDown, DiffNewerRevision,
+    DiffNextChange, DiffNextUnviewed, DiffOlderRevision, DiffOpen, DiffSendReview, DiffShowKeys,
+    DiffSwitchPane, DiffToggleStaged, DiffToggleViewed, ToggleDiffIgnoreWhitespace,
+    ToggleDiffLineWrap, ToggleDiffViewMode,
 };
 use gpui::prelude::*;
 use gpui::*;
@@ -15,15 +19,20 @@ use okena_files::file_tree::{
 use okena_files::selection::Selection2DNonEmpty;
 use okena_files::theme::theme;
 use okena_git::DiffMode;
+use okena_ui::button::button_primary;
+use okena_ui::icon_button::icon_button;
 use okena_ui::modal::{
     detached_needs_controls, fullscreen_overlay, fullscreen_panel, window_drag_spacer,
     window_min_max_controls,
 };
 use okena_ui::resizable_sidebar::resizable_sidebar;
 use okena_ui::shortcuts::{shortcut_for_action_in, shortcut_tooltip};
+use okena_ui::simple_input::{SimpleInput, SimpleInputState};
 use okena_ui::toggle::segmented_toggle;
 use okena_ui::tokens::{ui_text, ui_text_md, ui_text_ms, ui_text_sm, ui_text_xl};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The effective shortcut of `action` inside Git Diff, as the user configured it.
 fn diff_shortcut(action: &dyn Action, cx: &App) -> Option<String> {
@@ -38,6 +47,20 @@ fn diff_action_tooltip(
     move |window, cx| {
         let shortcut = diff_shortcut(&action, cx);
         shortcut_tooltip(description, shortcut.as_deref(), window, cx)
+    }
+}
+
+/// Border of a text field: bright while it has the keyboard.
+pub(super) fn field_border(
+    input: &Entity<SimpleInputState>,
+    t: &ThemeColors,
+    window: &Window,
+    cx: &App,
+) -> u32 {
+    if input.read(cx).focus_handle(cx).is_focused(window) {
+        t.border_active
+    } else {
+        t.border
     }
 }
 
@@ -74,33 +97,26 @@ fn diff_toggle(
         .child(label)
 }
 
+/// Viewed files step back so the rest stands out.
+const VIEWED_OPACITY: f32 = 0.55;
+const NOTICE_TIME: Duration = Duration::from_millis(2500);
+
 /// Commands the diff viewer reads from raw key presses instead of bindable actions.
 enum BuiltinKey {
     Search,
-    ToggleMode,
-    PrevFile,
-    NextFile,
-    ScrollLeft,
-    ScrollRight,
-    Newer,
-    Older,
     Copy,
     SelectAll,
 }
 
 fn builtin_key(keystroke: &Keystroke) -> Option<BuiltinKey> {
-    let primary = keystroke.modifiers.platform || keystroke.modifiers.control;
+    let modifiers = &keystroke.modifiers;
+    if !(modifiers.platform || modifiers.control) || modifiers.shift || modifiers.alt {
+        return None;
+    }
     Some(match keystroke.key.as_str() {
-        "f" if primary => BuiltinKey::Search,
-        "tab" => BuiltinKey::ToggleMode,
-        "up" => BuiltinKey::PrevFile,
-        "down" => BuiltinKey::NextFile,
-        "left" => BuiltinKey::ScrollLeft,
-        "right" => BuiltinKey::ScrollRight,
-        "[" => BuiltinKey::Newer,
-        "]" => BuiltinKey::Older,
-        "c" if primary => BuiltinKey::Copy,
-        "a" if primary => BuiltinKey::SelectAll,
+        "f" => BuiltinKey::Search,
+        "c" => BuiltinKey::Copy,
+        "a" => BuiltinKey::SelectAll,
         _ => return None,
     })
 }
@@ -131,6 +147,8 @@ fn binary_preview_message<T: 'static>(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CancelTarget {
+    Keys,
+    Comment,
     Search,
     Delete,
     Discard,
@@ -138,13 +156,19 @@ enum CancelTarget {
     CommitMenu,
     SelectionMenu,
     Selection,
+    SearchAll,
+    FileFilter,
     Navigation,
 }
 
 impl DiffViewer {
     /// Shared by keyboard dispatch and the Back tooltip; keep priority here only.
     fn cancel_target(&self) -> CancelTarget {
-        if self.search.is_some() {
+        if self.show_keys {
+            CancelTarget::Keys
+        } else if self.comment_editor.is_some() {
+            CancelTarget::Comment
+        } else if self.search.is_some() {
             CancelTarget::Search
         } else if self.delete_confirm.is_some() {
             CancelTarget::Delete
@@ -156,8 +180,12 @@ impl DiffViewer {
             CancelTarget::CommitMenu
         } else if self.selection_context_menu.is_some() {
             CancelTarget::SelectionMenu
-        } else if self.selection.normalized_non_empty().is_some() {
+        } else if self.selection.normalized_non_empty().is_some() || self.cursor.anchor.is_some() {
             CancelTarget::Selection
+        } else if self.search_all.is_some() {
+            CancelTarget::SearchAll
+        } else if self.file_filter.is_some() {
+            CancelTarget::FileFilter
         } else {
             CancelTarget::Navigation
         }
@@ -166,6 +194,13 @@ impl DiffViewer {
     fn handle_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.cancel_target() {
             CancelTarget::Search => return self.close_search(window, cx),
+            CancelTarget::Comment => return self.cancel_comment(window, cx),
+            CancelTarget::SearchAll => return self.close_search_all(window, cx),
+            CancelTarget::FileFilter => {
+                self.clear_file_filter(self.is_typing(window, cx), cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            CancelTarget::Keys => self.show_keys = false,
             CancelTarget::Navigation => return self.back_or_close(cx),
             CancelTarget::Delete => self.delete_confirm = None,
             CancelTarget::Discard => self.discard_confirm = None,
@@ -173,11 +208,47 @@ impl DiffViewer {
             CancelTarget::CommitMenu => self.commit_hash_menu = None,
             CancelTarget::SelectionMenu => self.selection_context_menu = None,
             CancelTarget::Selection => {
-                self.selection.clear();
-                self.selection_side = None;
+                self.clear_text_selection();
+                self.cursor.anchor = None;
             }
         }
         cx.notify();
+    }
+
+    /// Show a short message in the footer.
+    pub(super) fn set_notice(&mut self, notice: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notice = Some(notice.into());
+        self.notice_generation = self.notice_generation.wrapping_add(1);
+        let generation = self.notice_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TIME).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.notice_generation == generation {
+                    this.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The button that sends the review, once there is something to send.
+    fn render_send_button(&self, t: &ThemeColors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let count = self.review_comments(cx).len();
+        if count == 0 {
+            return None;
+        }
+        Some(
+            button_primary("send-review", format!("Send review ({count})"), t)
+                .flex_shrink_0()
+                .tooltip(diff_action_tooltip(
+                    "Paste all comments into the terminal you came from",
+                    DiffSendReview,
+                ))
+                .on_click(cx.listener(|this, _, window, cx| this.send_review(window, cx)))
+                .into_any_element(),
+        )
     }
 
     // GPUI render helper: params are render inputs (theme, flags, callbacks).
@@ -388,6 +459,7 @@ impl DiffViewer {
                 h_flex()
                     .flex_shrink_0()
                     .gap(px(8.0))
+                    .children(self.render_send_button(t, cx))
                     .child(
                         diff_toggle(
                             "wrap-lines-toggle",
@@ -549,13 +621,14 @@ impl DiffViewer {
                                     cx.listener(|this, _, _window, cx| this.navigate_newer(cx)),
                                 )
                             })
-                            .tooltip(move |_window, cx| {
-                                Tooltip::new(if can_newer {
-                                    "Newer revision  ["
-                                } else {
-                                    "No newer revision"
-                                })
-                                .build(_window, cx)
+                            .tooltip(move |window, cx| {
+                                if can_newer {
+                                    return diff_action_tooltip(
+                                        "Newer revision",
+                                        DiffNewerRevision,
+                                    )(window, cx);
+                                }
+                                Tooltip::new("No newer revision").build(window, cx)
                             })
                             .child(
                                 svg()
@@ -605,15 +678,19 @@ impl DiffViewer {
                                     cx.listener(|this, _, _window, cx| this.navigate_older(cx)),
                                 )
                             })
-                            .tooltip(move |_window, cx| {
-                                Tooltip::new(if can_older {
-                                    "Older revision  ]"
-                                } else if history_loading {
+                            .tooltip(move |window, cx| {
+                                if can_older {
+                                    return diff_action_tooltip(
+                                        "Older revision",
+                                        DiffOlderRevision,
+                                    )(window, cx);
+                                }
+                                Tooltip::new(if history_loading {
                                     "Loading commit history"
                                 } else {
                                     "No older revision"
                                 })
-                                .build(_window, cx)
+                                .build(window, cx)
                             })
                             .child(
                                 svg()
@@ -731,6 +808,7 @@ impl DiffViewer {
         gutter_width: f32,
         tree_elements: Vec<AnyElement>,
         theme_colors: Arc<ThemeColors>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sidebar_visible = self.sidebar_visible;
@@ -750,17 +828,23 @@ impl DiffViewer {
             })
             .when(!loading && has_error, |d| {
                 d.child(
-                    div().flex_1().flex().items_center().justify_center().child(
-                        div()
-                            .text_size(ui_text_xl(cx))
-                            .text_color(rgb(t.text_muted))
-                            .child(error_message.unwrap_or_default()),
-                    ),
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(24.0))
+                        .child(
+                            div()
+                                .text_size(ui_text_xl(cx))
+                                .text_color(rgb(t.text_muted))
+                                .child(error_message.unwrap_or_default()),
+                        )
+                        .children(self.render_stray_comments(t, cx)),
                 )
             })
             .when(!loading && !has_error && has_files, |d| {
                 d.when(sidebar_visible, |d| {
-                    d.child(self.render_sidebar(t, tree_elements, cx))
+                    d.child(self.render_sidebar(t, tree_elements, window, cx))
                 })
                 .child(self.render_diff_pane(
                     t,
@@ -778,40 +862,45 @@ impl DiffViewer {
         &self,
         t: &ThemeColors,
         tree_elements: Vec<AnyElement>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let header = div()
-            .px(px(16.0))
-            .py(px(10.0))
-            .border_b_1()
-            .border_color(rgb(t.border))
-            .text_size(ui_text_ms(cx))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(t.text_muted))
-            .line_height(px(11.0))
-            .child("Files");
-        let composition = self.render_composition(t, cx);
-        let filter_footer = self.render_composition_footer(t, cx);
-        let tree = div()
-            .id("file-tree")
-            .flex_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.tree_scroll_handle)
-            .py(px(6.0))
-            .children(tree_elements);
+        let children: Vec<AnyElement> = if let Some(results) = self.render_search_all(t, window, cx)
+        {
+            vec![results]
+        } else {
+            let tree = div()
+                .id("file-tree")
+                .flex_1()
+                .overflow_y_scroll()
+                .track_scroll(&self.tree_scroll_handle)
+                .py(px(6.0))
+                .children(tree_elements);
+            self.render_composition(t, cx)
+                .into_iter()
+                .chain([self.render_files_header(t, cx)])
+                .chain(self.render_file_filter(t, window, cx))
+                .chain([tree.into_any_element()])
+                .chain(self.render_stray_comments(t, cx))
+                .chain(self.render_composition_footer(t, cx))
+                .collect()
+        };
+        let width = if self.search_all.is_some() {
+            self.sidebar_resize
+                .width()
+                .max(super::search_all::MIN_WIDTH)
+        } else {
+            self.sidebar_resize.width()
+        };
 
         let entity = cx.entity().downgrade();
         let entity_for_end = entity.clone();
         resizable_sidebar(
-            self.sidebar_resize.width(),
+            width,
             t.bg_primary,
             t.border,
             t.border_active,
-            composition
-                .into_iter()
-                .chain([header.into_any_element(), tree.into_any_element()])
-                .chain(filter_footer)
-                .collect(),
+            children,
             move |mouse_pos, cx| {
                 if let Some(entity) = entity.upgrade() {
                     entity.update(cx, |this, _| {
@@ -825,6 +914,166 @@ impl DiffViewer {
                 }
             },
         )
+    }
+
+    fn render_files_header(&self, t: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let (viewed, all) = self.viewed_count(None, cx);
+        let is_done = viewed == all;
+        h_flex()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(8.0))
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(rgb(t.border))
+            .text_size(ui_text_ms(cx))
+            .text_color(rgb(t.text_muted))
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Files"),
+            )
+            .child(
+                div()
+                    .when(is_done, |d| d.text_color(rgb(t.diff_added_fg)))
+                    .child(format!("{viewed} / {all} viewed")),
+            )
+            .child(
+                icon_button("filter-files", "icons/search.svg", t)
+                    .tooltip(diff_action_tooltip("Filter files by name", DiffFilterFiles))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_file_filter(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_file_filter(
+        &self,
+        t: &ThemeColors,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let filter = self.file_filter.as_ref()?;
+        let is_empty = self.files_in_tree_order().is_empty();
+        Some(
+            v_flex()
+                .flex_shrink_0()
+                .p(px(8.0))
+                .gap(px(6.0))
+                .border_b_1()
+                .border_color(rgb(t.border))
+                .child(
+                    h_flex()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("file-filter-input")
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(rgb(field_border(&filter.input, t, window, cx)))
+                                .bg(rgb(t.bg_secondary))
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        let key = event.keystroke.key.as_str();
+                                        // Escape is the viewer's Cancel action.
+                                        if key == "escape" {
+                                            return;
+                                        }
+                                        cx.stop_propagation();
+                                        match key {
+                                            "enter" => this.accept_file_filter(window, cx),
+                                            "down" => this.next_file(cx),
+                                            "up" => this.prev_file(cx),
+                                            _ => {}
+                                        }
+                                    },
+                                ))
+                                .child(SimpleInput::new(&filter.input).text_size(ui_text_md(cx))),
+                        )
+                        .child(
+                            icon_button("clear-file-filter", "icons/close.svg", t).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.clear_file_filter(false, cx);
+                                    window.focus(&this.focus_handle, cx);
+                                }),
+                            ),
+                        ),
+                )
+                .when(is_empty, |d| {
+                    d.child(
+                        div()
+                            .px(px(8.0))
+                            .text_size(ui_text_ms(cx))
+                            .text_color(rgb(t.text_muted))
+                            .child("No file matches"),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// "Change 3 / 7" and the Viewed button of the open file.
+    fn render_review_state(&self, t: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewed = self.is_viewed(self.selected_file_index, cx);
+        let changes = self.changes.len();
+        h_flex()
+            .flex_shrink_0()
+            .gap(px(10.0))
+            .text_size(ui_text_ms(cx))
+            .when(changes > 0, |d| {
+                let position = match self.current_change() {
+                    Some(change) => format!("Change {} / {changes}", change + 1),
+                    None if changes == 1 => "1 change".to_string(),
+                    None => format!("{changes} changes"),
+                };
+                d.child(
+                    div()
+                        .id("change-position")
+                        .text_color(rgb(t.text_muted))
+                        .tooltip(diff_action_tooltip("Next change", DiffNextChange))
+                        .child(position),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("file-viewed")
+                    .cursor_pointer()
+                    .gap(px(5.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .when(viewed, |d| d.bg(rgb(t.bg_secondary)))
+                    .hover(|s| s.bg(rgb(t.bg_hover)))
+                    .text_color(rgb(if viewed {
+                        t.diff_added_fg
+                    } else {
+                        t.text_secondary
+                    }))
+                    .tooltip(diff_action_tooltip("Mark as viewed", DiffToggleViewed))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tree_folder = None;
+                        this.toggle_viewed(cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(if viewed {
+                                "icons/check.svg"
+                            } else {
+                                "icons/eye.svg"
+                            })
+                            .size(px(12.0))
+                            .text_color(rgb(if viewed {
+                                t.diff_added_fg
+                            } else {
+                                t.text_muted
+                            })),
+                    )
+                    .child(if viewed { "Viewed" } else { "Mark viewed" }),
+            )
     }
 
     // GPUI render helper: params are render inputs (theme, flags, callbacks).
@@ -971,7 +1220,8 @@ impl DiffViewer {
                                             .child(file_path),
                                     ),
                             ),
-                    ),
+                    )
+                    .child(self.render_review_state(t, cx)),
             )
             // In-page search bar (Cmd/Ctrl+F)
             .children(search_bar)
@@ -990,7 +1240,7 @@ impl DiffViewer {
                         DiffViewMode::SideBySide => this.render_side_by_side_lines(range, &tc, cx),
                     })
                 };
-                let lines = if self.wrap_lines {
+                let lines = if self.uses_variable_list() {
                     if self.wrapped_list.item_count() != item_count {
                         let top = self.wrapped_list.logical_scroll_top();
                         self.reset_wrapped_list(item_count, top);
@@ -1024,10 +1274,17 @@ impl DiffViewer {
                 // GPUI's variable-height List paints only its rows.
                 d.child(
                     div()
+                        .id("diff-lines-pane")
                         .flex_1()
                         .min_h_0()
                         .relative()
                         .bg(rgb(t.bg_secondary))
+                        // The list for varying heights has no sideways scroll of its own.
+                        .when(self.uses_variable_list(), |d| {
+                            d.on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                                this.handle_scroll_x(event, cx);
+                            }))
+                        })
                         .child(lines)
                         .when_some(scrollbar_geometry, |d, (_, _, thumb_y, thumb_height)| {
                             d.child(self.render_scrollbar_thumb(
@@ -1259,41 +1516,51 @@ impl DiffViewer {
     }
 
     pub(super) fn render_footer(&self, t: &ThemeColors, cx: &App) -> impl IntoElement {
-        let shows_revision_bar = self.shows_revision_bar();
-        let is_uncommitted = self.is_uncommitted();
-        div()
+        let hint = |action: &dyn Action, label: &'static str| {
+            diff_shortcut(action, cx).map(|key| self.render_hint(&key, label, t, cx))
+        };
+        let mut hints = vec![hint(&DiffSwitchPane, "switch side")];
+        match self.pane {
+            Pane::Tree => {
+                hints.push(hint(&DiffMoveDown, "down"));
+                hints.push(hint(
+                    &DiffOpen,
+                    if self.tree_folder.is_some() {
+                        "open folder"
+                    } else {
+                        "read"
+                    },
+                ));
+                hints.push(hint(&DiffFilterFiles, "filter"));
+            }
+            Pane::Diff => {
+                hints.push(hint(&DiffNextChange, "next change"));
+                hints.push(hint(&DiffComment, "comment"));
+            }
+        }
+        hints.push(hint(&DiffToggleViewed, "viewed"));
+        hints.push(hint(&DiffNextUnviewed, "next unviewed"));
+        if self.is_uncommitted() {
+            hints.push(hint(&DiffToggleStaged, "staged/unstaged"));
+        }
+        hints.push(hint(&DiffShowKeys, "all keys"));
+        h_flex()
             .px(px(16.0))
             .py(px(8.0))
+            .gap(px(20.0))
             .border_t_1()
             .border_color(rgb(t.border))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                h_flex()
-                    .gap(px(20.0))
-                    .child(self.render_hint("Esc", "close", t, cx))
-                    .when(is_uncommitted, |d| {
-                        d.child(self.render_hint("Tab", "staged/unstaged", t, cx))
-                    })
-                    .when_some(diff_shortcut(&ToggleDiffViewMode, cx), |d, key| {
-                        d.child(self.render_hint(&key, "split", t, cx))
-                    })
-                    .child(self.render_hint("\u{2191}\u{2193}", "files", t, cx))
-                    .when(shows_revision_bar, |d| {
-                        d.child(self.render_hint("[ ]", "revisions", t, cx))
-                    })
-                    .child(self.render_hint(
-                        if cfg!(target_os = "macos") {
-                            "\u{2318}C"
-                        } else {
-                            "Ctrl+C"
-                        },
-                        "copy",
-                        t,
-                        cx,
-                    )),
-            )
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .children(hints.into_iter().flatten())
+            .child(div().flex_1())
+            .children(self.notice.clone().map(|notice| {
+                div()
+                    .flex_shrink_0()
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_primary))
+                    .child(notice)
+            }))
     }
 
     pub(super) fn render_hint(
@@ -1302,7 +1569,7 @@ impl DiffViewer {
         action: &str,
         t: &ThemeColors,
         cx: &App,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         h_flex()
             .gap(px(5.0))
             .child(
@@ -1334,8 +1601,45 @@ impl DiffViewer {
         use super::context_menu::DiffTargetKind;
 
         let mut elements: Vec<AnyElement> = Vec::new();
+        let rows = self.file_tree_rows(false);
+        let cursor_row = self.tree_cursor_row(&rows);
+        let is_active = self.pane == Pane::Tree;
+        // The cursor is bright on the side the keyboard acts on.
+        let cursor_bar = |row: usize| {
+            (Some(row) == cursor_row).then(|| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.0))
+                    .bg(rgb(if is_active { t.border_active } else { t.border }))
+            })
+        };
+        let mut comments_per_file: HashMap<String, usize> = HashMap::new();
+        for comment in self.review_comments(cx) {
+            *comments_per_file.entry(comment.path).or_default() += 1;
+        }
+        let comment_badge = |count: usize, cx: &App| {
+            div()
+                .flex_shrink_0()
+                .ml(px(6.0))
+                .px(px(5.0))
+                .rounded(px(7.0))
+                .bg(rgb(t.button_primary_bg))
+                .text_size(ui_text_sm(cx))
+                .text_color(rgb(t.button_primary_fg))
+                .child(count.to_string())
+        };
+        let check = || {
+            svg()
+                .path("icons/check.svg")
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(rgb(t.diff_added_fg))
+        };
 
-        for row in self.file_tree_rows(false) {
+        for (row_index, row) in rows.into_iter().enumerate() {
             match row {
                 FileTreeRow::Folder {
                     path,
@@ -1345,10 +1649,39 @@ impl DiffViewer {
                 } => {
                     let path_for_toggle = path.clone();
                     let path_for_menu = path.clone();
+                    let (viewed, all) = self.viewed_count(Some(&path), cx);
+                    // A closed folder answers for the comments inside it.
+                    let hidden_comments: usize = if is_expanded {
+                        0
+                    } else {
+                        comments_per_file
+                            .iter()
+                            .filter(|(file, _)| is_inside(file, &path))
+                            .map(|(_, count)| count)
+                            .sum()
+                    };
                     elements.push(
                         expandable_folder_row(&name, depth, is_expanded, t, cx)
+                            .relative()
                             .id(ElementId::Name(format!("dv-folder-{path}").into()))
+                            .when(Some(row_index) == cursor_row, |d| d.bg(rgb(t.bg_selection)))
+                            .children(cursor_bar(row_index))
+                            .when(viewed > 0 && viewed < all, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(ui_text_ms(cx))
+                                        .text_color(rgb(t.text_muted))
+                                        .child(format!("{viewed} / {all}")),
+                                )
+                            })
+                            .when(viewed == all, |d| d.opacity(VIEWED_OPACITY).child(check()))
+                            .when(hidden_comments > 0, |d| {
+                                d.child(comment_badge(hidden_comments, cx))
+                            })
                             .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.set_pane(Pane::Tree, cx);
+                                this.tree_folder = Some(path_for_toggle.clone());
                                 this.toggle_folder(&path_for_toggle, cx);
                             }))
                             .on_mouse_down(
@@ -1374,6 +1707,8 @@ impl DiffViewer {
                     };
                     let filename = file.path.rsplit('/').next().unwrap_or(&file.path);
                     let is_selected = file_index == self.selected_file_index;
+                    let is_viewed = self.is_viewed(file_index, cx);
+                    let comments = comments_per_file.get(&file.path).copied().unwrap_or(0);
                     let file_path_for_menu = file.path.clone();
                     let name_color = if file.is_new {
                         Some(t.diff_added_fg)
@@ -1386,8 +1721,17 @@ impl DiffViewer {
                     elements.push(
                         expandable_file_row(filename, depth, name_color, false, t, cx)
                             .id(ElementId::Name(format!("tree-file-{file_index}").into()))
-                            .when(is_selected, |d| d.bg(rgb(t.bg_selection)))
+                            .when(is_selected, |d| {
+                                d.bg(rgb(if Some(row_index) == cursor_row {
+                                    t.bg_selection
+                                } else {
+                                    t.bg_secondary
+                                }))
+                            })
+                            .when(is_viewed, |d| d.opacity(VIEWED_OPACITY))
+                            .children(cursor_bar(row_index))
                             .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.set_pane(Pane::Tree, cx);
                                 this.select_file(file_index, cx);
                             }))
                             .on_mouse_down(
@@ -1424,6 +1768,8 @@ impl DiffViewer {
                                         }),
                                 )
                             })
+                            .when(is_viewed, |d| d.child(check()))
+                            .when(comments > 0, |d| d.child(comment_badge(comments, cx)))
                             .into_any_element(),
                     );
                 }
@@ -1471,9 +1817,9 @@ fn file_nav_button(
                     "No next file"
                 }
             } else if previous {
-                "Previous file  ↑"
+                "Previous file"
             } else {
-                "Next file  ↓"
+                "Next file"
             })
             .build(window, cx)
         })
@@ -1532,7 +1878,9 @@ impl Render for DiffViewer {
 
         let theme_colors = Arc::new(t);
 
-        if !focus_handle.is_focused(window) {
+        self.window = Some(window.window_handle());
+        self.start_refreshing(cx);
+        if !focus_handle.is_focused(window) && !self.is_typing(window, cx) {
             window.focus(&focus_handle, cx);
         }
 
@@ -1547,52 +1895,15 @@ impl Render for DiffViewer {
                     d.top(px(28.0))
                 })
         };
-        outer
+        Self::with_key_actions(outer, cx)
             .track_focus(&focus_handle)
             .key_context(DIFF_VIEWER_KEY_CONTEXT)
-            .on_action(cx.listener(|this, _: &ToggleDiffLineWrap, window, cx| {
-                if this.focus_handle.is_focused(window) {
-                    this.toggle_line_wrap(cx);
-                } else {
-                    cx.propagate();
-                }
-            }))
-            .on_action(
-                cx.listener(|this, _: &ToggleDiffIgnoreWhitespace, window, cx| {
-                    if this.focus_handle.is_focused(window) {
-                        this.toggle_ignore_whitespace(cx);
-                    } else {
-                        cx.propagate();
-                    }
-                }),
-            )
-            .on_action(cx.listener(|this, _: &ToggleDiffViewMode, window, cx| {
-                if this.focus_handle.is_focused(window) {
-                    this.toggle_view_mode(cx);
-                } else {
-                    cx.propagate();
-                }
-            }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 this.handle_cancel(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match builtin_key(&event.keystroke) {
                     Some(BuiltinKey::Search) => this.open_search(window, cx),
-                    Some(BuiltinKey::ToggleMode) => this.toggle_mode(cx),
-                    Some(BuiltinKey::PrevFile) => this.prev_file(cx),
-                    Some(BuiltinKey::NextFile) => this.next_file(cx),
-                    Some(BuiltinKey::ScrollLeft) => {
-                        this.scroll_x = (this.scroll_x - 40.0).max(0.0);
-                        cx.notify();
-                    }
-                    Some(BuiltinKey::ScrollRight) => {
-                        let max = this.max_scroll_x();
-                        this.scroll_x = (this.scroll_x + 40.0).min(max);
-                        cx.notify();
-                    }
-                    Some(BuiltinKey::Newer) => this.navigate_newer(cx),
-                    Some(BuiltinKey::Older) => this.navigate_older(cx),
                     Some(BuiltinKey::Copy) => this.copy_selection(cx),
                     Some(BuiltinKey::SelectAll) => this.select_all(cx),
                     None => {}
@@ -1663,10 +1974,12 @@ impl Render for DiffViewer {
                 gutter_width,
                 tree_elements,
                 theme_colors,
+                window,
                 cx,
             ))
             .child(self.render_footer(&t, cx))
             .children(self.render_context_overlays(&t, cx))
+            .children(self.render_keys(&t, window, cx))
     }
 }
 

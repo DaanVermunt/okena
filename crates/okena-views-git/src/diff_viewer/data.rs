@@ -1,6 +1,7 @@
 //! Async loading and processing for the diff viewer: fetching the diff,
 //! syntax-highlighting the selected file, and (re-)building the file tree.
 
+use super::cursor::{DiffCursor, Jump};
 use super::provider::DiffListing;
 use super::syntax::process_file;
 use super::types::{DiffDisplayFile, DisplayItem, FileStats, FileTreeNode};
@@ -52,8 +53,10 @@ impl DiffViewer {
         select_file: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.save_comment(cx);
         self.request_generation = self.request_generation.wrapping_add(1);
         let request_generation = self.request_generation;
+        self.listing_generation = self.listing_generation.wrapping_add(1);
         if matches!(mode, DiffMode::WorkingTree | DiffMode::Staged) {
             self.uncommitted_mode = mode.clone();
             self.commit_message = None;
@@ -78,6 +81,11 @@ impl DiffViewer {
         self.wrapped_list.reset(0);
         self.max_line_chars = 0;
         self.composition.clear();
+        self.tree_folder = None;
+        self.cursor = DiffCursor::default();
+        self.pending_jump = None;
+        self.is_file_outdated = false;
+        self.rows_changed(cx);
         cx.notify();
 
         let provider = self.provider.clone();
@@ -109,16 +117,17 @@ impl DiffViewer {
                             this.store_diff_listing(listing);
                             this.build_file_tree();
 
-                            // Select specific file if requested
-                            if let Some(ref file_path) = select_file
-                                && let Some(index) =
-                                    this.file_stats.iter().position(|f| f.path == *file_path)
-                            {
-                                this.selected_file_index = index;
-                            }
+                            let requested = select_file.and_then(|path| {
+                                this.file_stats.iter().position(|file| file.path == path)
+                            });
+                            this.selected_file_index = requested
+                                .or_else(|| this.first_unviewed(cx))
+                                .unwrap_or_default();
 
                             this.process_current_file_async(cx);
+                            this.reveal_tree_cursor();
                             this.load_composition_async(cx);
+                            this.search_all_outdated(cx);
                         }
                     }
                     Err(e) => {
@@ -161,8 +170,10 @@ impl DiffViewer {
             self.binary_preview_loading = false;
             self.current_file_old_content = None;
             self.current_file_new_content = None;
+            self.pending_jump = None;
             return;
         };
+        self.pending_jump.get_or_insert(Jump::FirstChange);
 
         let cached = self.file_diffs.get(&file_index).cloned();
         let provider = self.provider.clone();
@@ -275,6 +286,7 @@ impl DiffViewer {
                     return;
                 }
                 this.binary_preview_loading = false;
+                let jump = this.pending_jump.take().unwrap_or(Jump::FirstChange);
                 let result = result.map(|(raw_file, processed)| {
                     this.file_diffs.insert(file_index, raw_file);
                     processed
@@ -293,6 +305,8 @@ impl DiffViewer {
                         this.current_file = Some(display_file);
                         this.wrapped_list.reset(0);
                         this.update_side_by_side_cache();
+                        this.rows_changed(cx);
+                        this.apply_jump(jump, cx);
                     }
                     Ok(ProcessedFile::Binary {
                         display_file,
@@ -326,9 +340,11 @@ impl DiffViewer {
                             new: new.map(|side| install(*side, "binary-diff-new", cx)),
                         });
                         this.side_by_side_lines.clear();
+                        this.rows_changed(cx);
                     }
                     Err(error) => {
                         this.current_file = None;
+                        this.rows_changed(cx);
                         this.error_message = Some(error);
                     }
                 }
@@ -364,7 +380,7 @@ impl DiffViewer {
             self.file_stats
                 .iter()
                 .enumerate()
-                .filter(|(_, file)| self.composition.accepts(&file.path))
+                .filter(|(_, file)| self.shows_file(&file.path))
                 .map(|(index, file)| (index, &file.path)),
         );
         self.file_tree = tree;
@@ -373,7 +389,11 @@ impl DiffViewer {
         Self::collect_folder_paths(&self.file_tree, "", &mut self.expanded_folders);
     }
 
-    fn collect_folder_paths(node: &FileTreeNode, parent: &str, out: &mut HashSet<String>) {
+    pub(super) fn collect_folder_paths(
+        node: &FileTreeNode,
+        parent: &str,
+        out: &mut HashSet<String>,
+    ) {
         for (name, child) in &node.children {
             let path = if parent.is_empty() {
                 name.clone()
@@ -403,18 +423,19 @@ impl DiffViewer {
     /// Separate from the diff on purpose: it parses source, so it must never
     /// delay the diff the reviewer actually asked for.
     pub(super) fn load_composition_async(&mut self, cx: &mut Context<Self>) {
-        let generation = self.request_generation;
+        let generation = self.listing_generation;
         let provider = self.provider.clone();
         let mode = self.diff_mode.clone();
         let ignore_whitespace = self.ignore_whitespace;
-        self.composition.loading = true;
+        // A refresh keeps showing the previous composition meanwhile.
+        self.composition.loading = self.composition.data.is_none();
 
         cx.spawn(async move |this, cx| {
             let result =
                 smol::unblock(move || provider.get_review_composition(mode, ignore_whitespace))
                     .await;
             let _ = this.update(cx, |this, cx| {
-                if this.request_generation != generation {
+                if this.listing_generation != generation {
                     return;
                 }
                 match result {
@@ -427,31 +448,11 @@ impl DiffViewer {
         .detach();
     }
 
-    /// Rebuild the tree for the current role filter, keeping a visible file
-    /// selected so the diff pane never goes blank behind a filter.
-    pub(super) fn apply_role_filter(&mut self, cx: &mut Context<Self>) {
-        self.build_file_tree();
-        let selected_visible = self
-            .file_stats
-            .get(self.selected_file_index)
-            .is_some_and(|file| self.composition.accepts(&file.path));
-        if !selected_visible
-            && let Some(index) = self
-                .file_stats
-                .iter()
-                .position(|file| self.composition.accepts(&file.path))
-        {
-            self.selected_file_index = index;
-            self.process_current_file_async(cx);
-        }
-        cx.notify();
-    }
-
-    /// Files the role filter lets through.
+    /// Files the filters let through.
     pub(super) fn visible_file_count(&self) -> usize {
         self.file_stats
             .iter()
-            .filter(|file| self.composition.accepts(&file.path))
+            .filter(|file| self.shows_file(&file.path))
             .count()
     }
 }
@@ -465,5 +466,6 @@ fn without_hunks(entry: &DiffFileEntry) -> FileDiff {
         is_binary: entry.is_binary,
         lines_added: entry.lines_added,
         lines_removed: entry.lines_removed,
+        fingerprint: entry.fingerprint.clone(),
     }
 }
