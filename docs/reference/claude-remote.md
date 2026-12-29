@@ -53,8 +53,9 @@ channel attached; `claude_sessions` in `GET /v1/state`) or has an open dialog
   ([Run info](#run-info)). A copied picture or image file pastes into the box
   as an **Image** chip, among the text and edited like a letter; the pointer on
   it shows the picture, there and in the sent message. It is uploaded when the
-  message goes ([Attached files](#attached-files)). On macOS the microphone
-  button starts the system's dictation in the box. A line at the end of the chat says what a
+  message goes ([Attached files](#attached-files)). What is written and not sent
+  waits, per agent, while another agent shows and until okena quits. On macOS the
+  microphone button starts the system's dictation in the box. A line at the end of the chat says what a
   working Claude is doing. The box takes vim keys with Settings → General →
   **Vim Mode** (`agent_chat_vim`), and names the mode whenever it is not
   insert; Esc or Ctrl+C leaves a mode, and only Esc interrupts Claude. `AskUserQuestion` dialogs are cards with option buttons (a

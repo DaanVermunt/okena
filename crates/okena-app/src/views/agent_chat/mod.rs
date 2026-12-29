@@ -35,7 +35,7 @@ use okena_transport::remote_action::{JsonRequestError, RemoteActionClient};
 use okena_ui::tokens::{ui_text, ui_text_md, ui_text_ms};
 
 use crate::theme::theme;
-use composer::{Composer, ComposerEvent};
+use composer::{Composer, ComposerEvent, Draft};
 use select::TextSelection;
 use model::{ChatActivity, ChatRow, CommandReply, LocalCommand, Question, Transcript};
 
@@ -144,6 +144,14 @@ pub fn set_view_choice(project_id: &str, chat: bool, cx: &mut App) {
         .insert(project_id.to_string(), chat);
 }
 
+/// The message being written to each agent, by its connection and terminal.
+/// Kept here for the same reason as [`ViewChoices`]: a look at another agent
+/// must not cost what was typed.
+#[derive(Default)]
+struct Drafts(HashMap<(String, String), Draft>);
+
+impl Global for Drafts {}
+
 impl AgentChat {
     /// A chat on the agent running in `terminal_id`, which may carry the
     /// client's connection prefix.
@@ -157,9 +165,16 @@ impl AgentChat {
     ) -> Self {
         let terminal_id = okena_transport::client::strip_prefix(terminal_id, client.connection_id());
         let composer = cx.new(|_| Composer::new("Message Claude, / for commands"));
+        let draft = cx
+            .try_global::<Drafts>()
+            .and_then(|drafts| drafts.0.get(&(client.connection_id().to_string(), terminal_id.clone())).cloned());
+        if let Some(draft) = draft {
+            composer.update(cx, |composer, cx| composer.restore(draft, cx));
+        }
         let poll = Self::poll(cx);
         let composer_events = cx.subscribe(&composer, |this, _, event: &ComposerEvent, cx| match event {
             ComposerEvent::Changed => {
+                this.keep_draft(cx);
                 this.clear_selection(cx);
                 // A growing box takes room from the chat above: whoever reads
                 // its end keeps seeing it.
@@ -229,6 +244,21 @@ impl AgentChat {
             self.track_working();
             cx.notify();
         }
+    }
+
+    /// Which of the [`Drafts`] is this chat's.
+    fn draft_key(&self) -> (String, String) {
+        (self.client.connection_id().to_string(), self.terminal_id.clone())
+    }
+
+    /// Remember what the message box holds for when this agent is back in view.
+    fn keep_draft(&self, cx: &mut Context<Self>) {
+        let draft = self.composer.read(cx).draft(cx);
+        let drafts = &mut cx.default_global::<Drafts>().0;
+        match draft {
+            Some(draft) => drafts.insert(self.draft_key(), draft),
+            None => drafts.remove(&self.draft_key()),
+        };
     }
 
     fn activity(&self) -> ChatActivity {
@@ -418,6 +448,10 @@ impl AgentChat {
         let client = self.client.clone();
         let terminal_id = self.terminal_id.clone();
         let images = self.composer.read(cx).images_in(&text);
+        // On its way it is no draft any more, also when the chat goes out of
+        // view before Claude has it. Unless it does not get there.
+        let key = self.draft_key();
+        let unsent = cx.default_global::<Drafts>().0.remove(&key);
         cx.spawn(async move |this, cx| {
             let result = crate::blocking::unblock(move || {
                 // Claude reads files on its own machine, so the images go there.
@@ -440,6 +474,11 @@ impl AgentChat {
                 Ok::<_, String>((body.text, response))
             })
             .await;
+            if let (Err(_), Some(draft)) = (&result, unsent) {
+                cx.update(|cx| {
+                    cx.default_global::<Drafts>().0.entry(key).or_insert(draft);
+                });
+            }
             let _ = this.update(cx, |this, cx| {
                 this.sending = false;
                 match result {

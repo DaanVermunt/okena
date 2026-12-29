@@ -85,12 +85,21 @@ impl Menu {
     }
 }
 
+/// A message being written: its text, with the caret and the images in it.
+#[derive(Clone)]
+pub struct Draft {
+    text: String,
+    caret: usize,
+    images: Images,
+}
+
 pub struct Composer {
     placeholder: &'static str,
     /// Built on the first frame: it needs a window, and the chat has none.
     input: Option<Entity<TextareaState>>,
-    /// A text to show as soon as there is a window to set it with.
-    incoming: Option<String>,
+    /// A text to show as soon as there is a window to set it with, and where
+    /// its caret goes.
+    incoming: Option<(String, usize)>,
     vim: Vim,
     images: Images,
     /// The user's own commands, then Claude's.
@@ -129,7 +138,7 @@ impl Composer {
 
     pub fn value(&self, cx: &App) -> String {
         match (&self.incoming, &self.input) {
-            (Some(text), _) => text.clone(),
+            (Some((text, _)), _) => text.clone(),
             (None, Some(input)) => input.read(cx).value().to_string(),
             (None, None) => String::new(),
         }
@@ -138,7 +147,29 @@ impl Composer {
     pub fn set_value(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         let text = text.into();
         self.images.keep_only(&text);
-        self.incoming = Some(text);
+        let end = text.len();
+        self.incoming = Some((text, end));
+        cx.notify();
+    }
+
+    /// What is written now; `None` for an empty box.
+    pub fn draft(&self, cx: &App) -> Option<Draft> {
+        let (text, caret) = match &self.incoming {
+            Some(incoming) => incoming.clone(),
+            None => {
+                let buf = self.buffer(cx);
+                (buf.text, buf.cursor)
+            }
+        };
+        let mut images = self.images.clone();
+        images.keep_only(&text);
+        (!text.is_empty()).then_some(Draft { text, caret, images })
+    }
+
+    /// Go on with `draft`.
+    pub fn restore(&mut self, draft: Draft, cx: &mut Context<Self>) {
+        self.images = draft.images;
+        self.incoming = Some((draft.text, draft.caret));
         cx.notify();
     }
 
@@ -300,12 +331,12 @@ impl Composer {
                 input
             }
         };
-        if let Some(text) = self.incoming.take() {
-            let end = text.len();
-            self.vim.reset(&Buffer { text: text.clone(), cursor: end });
+        if let Some((text, caret)) = self.incoming.take() {
+            let content = self.images.content(&text);
+            self.vim.reset(&Buffer { text, cursor: caret });
             input.update(cx, |input, cx| {
-                input.set_value(text, window, cx);
-                input.set_selected_range(end..end, cx);
+                input.set_value(content, window, cx);
+                input.set_selected_range(caret..caret, cx);
             });
             cx.emit(ComposerEvent::Changed);
         }

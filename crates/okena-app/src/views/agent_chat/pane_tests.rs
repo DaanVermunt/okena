@@ -459,3 +459,114 @@ fn a_model_switch_is_confirmed_in_the_chat(cx: &mut TestAppContext) {
     assert_eq!(poll(cx, done()), (ChatActivity::Working, None, None));
     assert_eq!(poll(cx, done()), (ChatActivity::Ready, None, Some("Set model to Opus 5.5".into())));
 }
+
+/// One agent at a time, as when focused: the chat of the other is dropped with
+/// its column, and built again on the way back.
+#[gpui::test]
+fn a_draft_waits_while_another_agent_shows(cx: &mut TestAppContext) {
+    struct OneAgent(Entity<AgentChat>);
+    impl Render for OneAgent {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+    // Takes one message, and refuses the next: nobody listens any more.
+    let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = daemon.local_addr().unwrap().port();
+    let chat = move |id: &str, cx: &mut App| -> Entity<AgentChat> {
+        let config = serde_json::json!({"id": "c", "name": "x", "host": "127.0.0.1", "port": port});
+        let client = RemoteActionClient::new(serde_json::from_value(config).unwrap(), String::new());
+        cx.new(|cx| {
+            let mut chat = AgentChat::new(client, id, None, cx);
+            chat._poll = gpui::Task::ready(());
+            chat
+        })
+    };
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        let theme = cx.new(|_| AppTheme::new(ThemeMode::Dark, true));
+        cx.set_global(GlobalTheme(theme));
+        let settings = cx.new(|_| SettingsState::new(Default::default()));
+        cx.set_global(GlobalSettings(settings));
+        cx.set_global(okena_ui::tokens::GlobalUiFontSize(|_| 13.0));
+    });
+    let (root, vcx) = cx.add_window_view(|_, cx| OneAgent(chat("remote:c:one", cx)));
+    let switch = |vcx: &mut VisualTestContext, id: &str| {
+        vcx.run_until_parked();
+        let gone = vcx.update(|window, cx| {
+            let next = chat(id, cx);
+            next.read(cx).composer.clone().update(cx, |composer, cx| composer.focus(window, cx));
+            root.update(cx, |root, cx| {
+                cx.notify();
+                std::mem::replace(&mut root.0, next).downgrade()
+            })
+        });
+        vcx.run_until_parked();
+        assert!(gone.upgrade().is_none(), "the chat that is out of view was kept");
+    };
+    let said = |vcx: &mut VisualTestContext| {
+        vcx.run_until_parked();
+        vcx.update(|_, cx| root.read(cx).0.read(cx).composer.read(cx).value(cx))
+    };
+
+    switch(vcx, "remote:c:one");
+    vcx.simulate_input("compare this with");
+    switch(vcx, "remote:c:two");
+    assert_eq!(said(vcx), "", "a draft is its own agent's");
+    vcx.simulate_input("other");
+    switch(vcx, "remote:c:one");
+    assert_eq!(said(vcx), "compare this with");
+    // Typing goes on where it stopped, now with a picture.
+    vcx.simulate_input(" that ");
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1])));
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" });
+    let written = said(vcx);
+    assert!(written.starts_with("compare this with that ") && written.chars().count() > 23, "{written:?}");
+    switch(vcx, "remote:c:two");
+    assert_eq!(said(vcx), "other");
+    switch(vcx, "remote:c:one");
+    assert_eq!(said(vcx), written);
+    vcx.update(|_, cx| {
+        let composer = root.read(cx).0.read(cx).composer.clone();
+        assert_eq!(composer.read(cx).images_in(&written).len(), 1);
+    });
+    // Emptied by hand, it stays empty.
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a backspace" } else { "ctrl-a backspace" });
+    switch(vcx, "remote:c:two");
+    switch(vcx, "remote:c:one");
+    assert_eq!(said(vcx), "");
+
+    // Sent, and out of view before Claude has it: gone when it arrives, back
+    // when it does not.
+    let send_and_leave = |vcx: &mut VisualTestContext, text: &str| {
+        vcx.simulate_input(text);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let chat_now = root.read(cx).0.clone();
+            chat_now.update(cx, |chat, cx| chat.send(cx));
+            let next = chat("remote:c:two", cx);
+            root.update(cx, |root, _| root.0 = next);
+        });
+        switch(vcx, "remote:c:one");
+    };
+    let answer = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let (mut stream, _) = daemon.accept().unwrap();
+        let mut asked = String::new();
+        while !asked.contains("arrives") {
+            let mut some = [0; 4096];
+            let n = stream.read(&mut some).unwrap();
+            assert!(n > 0, "{asked}");
+            asked.push_str(&String::from_utf8_lossy(&some[..n]));
+        }
+        let body = r#"{"delivery":"pty"}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+    });
+    send_and_leave(vcx, "arrives");
+    answer.join().unwrap();
+    assert_eq!(said(vcx), "");
+    send_and_leave(vcx, "is lost");
+    switch(vcx, "remote:c:two");
+    switch(vcx, "remote:c:one");
+    assert_eq!(said(vcx), "is lost");
+}
