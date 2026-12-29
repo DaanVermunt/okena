@@ -1,6 +1,7 @@
 //! How the sidebar's Agents list looks (`sidebar.agent_list`): the view it
 //! starts in, what a card shows, and what one project does differently.
 
+use crate::agent_menu_settings::AgentMenuSettings;
 use okena_state::{AgentListView, AgentSortMode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -161,6 +162,9 @@ pub struct AgentListSettings {
     pub default_view: AgentListDefaultView,
     #[serde(default)]
     pub card: AgentCardParts,
+    /// The menu a right-click on an agent opens, the same for every project.
+    #[serde(default, skip_serializing_if = "AgentMenuSettings::is_default")]
+    pub menu: AgentMenuSettings,
     /// By project id. An agent follows the project it is listed under.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, AgentListOverride>,

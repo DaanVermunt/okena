@@ -1390,6 +1390,46 @@ fn an_agents_menu_asks_the_window_to_delete_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn archiving_from_the_menu_closes_the_agent(cx: &mut TestAppContext) {
+    let (_sidebar, actions, vcx) = draw(cx, agents_data(), SidebarList::Agents);
+    right_click(vcx, "agent-card-u1");
+    press(vcx, "agent-menu-archive");
+    assert!(vcx.debug_bounds("agent-menu-archive").is_none(), "the menu closed");
+    assert!(matches!(
+        actions.borrow().as_slice(),
+        [ActionRequest::AgentClose { project_id }] if project_id == "u1"
+    ));
+}
+
+#[gpui::test]
+fn the_menu_has_the_items_chosen_in_the_order_chosen(cx: &mut TestAppContext) {
+    use okena_workspace::settings::{AgentListSettings, AgentMenuItem};
+    let mut settings = AgentListSettings::default();
+    settings.menu.move_to(AgentMenuItem::Delete, AgentMenuItem::MoveToTop);
+    settings.menu.move_to(AgentMenuItem::Archive, AgentMenuItem::MoveToTop);
+    settings.menu.set_shown(AgentMenuItem::Pin, false);
+    let (_sidebar, _actions, vcx) = draw_with_list_settings(cx, agents_data(), settings);
+    right_click(vcx, "agent-card-u1");
+    assert!(vcx.debug_bounds("agent-menu-pin").is_none(), "turned off");
+    let delete = center(vcx, "agent-menu-delete").y;
+    let archive = center(vcx, "agent-menu-archive").y;
+    let view = center(vcx, "agent-menu-view").y;
+    assert!(delete < archive && archive < view);
+}
+
+#[gpui::test]
+fn a_menu_with_every_item_off_says_where_to_choose(cx: &mut TestAppContext) {
+    use okena_workspace::settings::{AgentListSettings, AgentMenuItem};
+    let mut settings = AgentListSettings::default();
+    for item in AgentMenuItem::ALL {
+        settings.menu.set_shown(item, false);
+    }
+    let (_sidebar, _actions, vcx) = draw_with_list_settings(cx, agents_data(), settings);
+    right_click(vcx, "agent-card-u1");
+    assert!(vcx.debug_bounds("agent-menu-empty").is_some());
+}
+
+#[gpui::test]
 fn only_a_merged_session_alone_on_its_task_deletes_in_one_click(cx: &mut TestAppContext) {
     let mut data = agents_data();
     for session in [

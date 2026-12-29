@@ -23,7 +23,7 @@ use crate::agent_card::{AgentTier, CardEmphasis, CardState, card_state};
 use okena_workspace::state::agent_groups;
 use crate::drag::{AgentDrag, AgentDragView, AgentProjectDrag};
 use crate::item_widgets::sidebar_rename_input;
-use okena_workspace::settings::AgentCardPart;
+use okena_workspace::settings::{AgentCardPart, AgentMenuItem};
 use okena_workspace::state::{AgentProjectSort, AgentSortMode};
 use okena_core::pr_stage::{PrProgress, PrStage};
 use okena_core::api::ActionRequest;
@@ -741,7 +741,7 @@ impl Sidebar {
                 "icons/clock.svg",
                 "Snooze 1 hour",
                 move |this, cx| {
-                    this.snooze_agent(&id, Some(super::snoozed_section::SNOOZE_CHOICES[0].1), cx)
+                    this.snooze_agent(&id, Some(super::snoozed_section::SNOOZE_DEFAULT_MS), cx)
                 },
                 cx,
             ));
@@ -2838,8 +2838,9 @@ impl Sidebar {
             .collect()
     }
 
-    /// The menu a right-click on an agent opens: pin it or unpin it, and
-    /// rename it.
+    /// The menu a right-click on an agent opens. Each item that applies to the
+    /// agent is built below; which of them show, and in which order, is chosen
+    /// in Settings → Agent List.
     pub(super) fn render_agent_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let Some((id, at)) = self.agent_menu.clone() else {
@@ -2870,12 +2871,7 @@ impl Sidebar {
                 None => Vec::new(),
             }
         };
-        let mut panel = okena_ui::menu::context_menu_panel("agent-menu", &t)
-            .min_w(px(180.0))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.agent_menu = None;
-                cx.notify();
-            }));
+        let mut items: Vec<(AgentMenuItem, AnyElement)> = Vec::new();
         // Only a live, top-level agent has a place of its own to pin: a
         // sub-agent goes where its parent goes, and a closed one is history.
         if let Some(placed) = placed.filter(|agent| agent.depth == 0) {
@@ -2883,15 +2879,26 @@ impl Sidebar {
             // places like any other.
             if let Some(among) = self.arranged_among(&id, cx) {
                 let first = among.first().cloned();
-                for (item, icon, label, to_top) in [
-                    ("agent-menu-to-top", "icons/chevron-up.svg", "Move to top", true),
-                    ("agent-menu-to-bottom", "icons/chevron-down.svg", "Move to bottom", false),
+                for (item, selector, icon, label) in [
+                    (
+                        AgentMenuItem::MoveToTop,
+                        "agent-menu-to-top",
+                        "icons/chevron-up.svg",
+                        "Move to top",
+                    ),
+                    (
+                        AgentMenuItem::MoveToBottom,
+                        "agent-menu-to-bottom",
+                        "icons/chevron-down.svg",
+                        "Move to bottom",
+                    ),
                 ] {
                     let id = id.clone();
-                    let before = first.clone().filter(|_| to_top);
-                    panel = panel.child(
-                        okena_ui::menu::menu_item(item, icon, label, &t)
-                            .debug_selector(move || item.to_string())
+                    let before = first.clone().filter(|_| item == AgentMenuItem::MoveToTop);
+                    items.push((
+                        item,
+                        okena_ui::menu::menu_item(selector, icon, label, &t)
+                            .debug_selector(move || selector.to_string())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _window, cx| {
@@ -2899,8 +2906,9 @@ impl Sidebar {
                                     this.arrange_agent(&id, before.as_deref(), cx);
                                     cx.notify();
                                 }),
-                            ),
-                    );
+                            )
+                            .into_any_element(),
+                    ));
                 }
             } else {
                 let for_pin = id.clone();
@@ -2909,7 +2917,8 @@ impl Sidebar {
                 } else {
                     ("Pin to top", AgentDrop::EndOfPinned)
                 };
-                panel = panel.child(
+                items.push((
+                    AgentMenuItem::Pin,
                     okena_ui::menu::menu_item("agent-menu-pin", "icons/bookmark.svg", label, &t)
                         .debug_selector(|| "agent-menu-pin".to_string())
                         .on_mouse_down(
@@ -2919,19 +2928,33 @@ impl Sidebar {
                                 this.drop_agent(&for_pin, drop.clone(), cx);
                                 cx.notify();
                             }),
-                        ),
-                );
+                        )
+                        .into_any_element(),
+                ));
             }
         }
         // In this window's Agents overview or not: the overview shows only
         // the agents added to it.
-        let in_view = self.workspace.read(cx).data().agent_in_view(self.window_id, &id);
+        let in_view = self
+            .workspace
+            .read(cx)
+            .data()
+            .agent_in_view(self.window_id, &id);
         let for_view = id.clone();
-        panel = panel.child(
+        items.push((
+            AgentMenuItem::View,
             okena_ui::menu::menu_item(
                 "agent-menu-view",
-                if in_view { "icons/eye-off.svg" } else { "icons/eye.svg" },
-                if in_view { "Remove from Agents view" } else { "Add to Agents view" },
+                if in_view {
+                    "icons/eye-off.svg"
+                } else {
+                    "icons/eye.svg"
+                },
+                if in_view {
+                    "Remove from Agents view"
+                } else {
+                    "Add to Agents view"
+                },
                 &t,
             )
             .debug_selector(|| "agent-menu-view".to_string())
@@ -2941,8 +2964,9 @@ impl Sidebar {
                     this.agent_menu = None;
                     this.set_agents_in_view(std::slice::from_ref(&for_view), !in_view, cx);
                 }),
-            ),
-        );
+            )
+            .into_any_element(),
+        ));
         // Out of "Needs you" without answering it, until the agent does
         // something new: only for one asking something.
         let asks = {
@@ -2958,7 +2982,8 @@ impl Sidebar {
         };
         if asks {
             let for_settle = id.clone();
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::Settle,
                 okena_ui::menu::menu_item("agent-menu-settle", "icons/check.svg", "Settle", &t)
                     .debug_selector(|| "agent-menu-settle".to_string())
                     .on_mouse_down(
@@ -2967,8 +2992,9 @@ impl Sidebar {
                             this.agent_menu = None;
                             this.settle_agent(&for_settle, cx);
                         }),
-                    ),
-            );
+                    )
+                    .into_any_element(),
+            ));
         }
         // Out of the way for a while, or back now.
         let snoozed = self
@@ -2978,7 +3004,8 @@ impl Sidebar {
             .is_some_and(|p| p.is_snoozed(okena_ui::ago::now_millis()));
         if snoozed {
             let for_wake = id.clone();
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::Wake,
                 okena_ui::menu::menu_item("agent-menu-wake", "icons/play.svg", "Wake now", &t)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2986,12 +3013,14 @@ impl Sidebar {
                             this.agent_menu = None;
                             this.snooze_agent(&for_wake, None, cx);
                         }),
-                    ),
-            );
+                    )
+                    .into_any_element(),
+            ));
         } else {
-            for (label, ms) in super::snoozed_section::SNOOZE_CHOICES {
+            for (item, label, ms) in super::snoozed_section::SNOOZE_CHOICES {
                 let for_snooze = id.clone();
-                panel = panel.child(
+                items.push((
+                    item,
                     okena_ui::menu::menu_item(
                         SharedString::from(format!("agent-menu-snooze-{ms}")),
                         "icons/clock.svg",
@@ -3004,8 +3033,9 @@ impl Sidebar {
                             this.agent_menu = None;
                             this.snooze_agent(&for_snooze, Some(ms), cx);
                         }),
-                    ),
-                );
+                    )
+                    .into_any_element(),
+                ));
             }
         }
         // The orchestrator role, given or taken away. The machine's own
@@ -3020,7 +3050,8 @@ impl Sidebar {
             .map(|p| p.is_orchestrator());
         if let Some(leads) = leads {
             let for_role = id.clone();
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::Orchestrator,
                 okena_ui::menu::menu_item(
                     "agent-menu-orchestrator",
                     "icons/network.svg",
@@ -3046,19 +3077,21 @@ impl Sidebar {
                         );
                         cx.notify();
                     }),
-                ),
-            );
+                )
+                .into_any_element(),
+            ));
         }
         // Another agent on the same work, grouped with this one.
         let start_label = {
             let workspace = self.workspace.read(cx);
-            workspace.project(&id).map(|p| {
-                agent_groups::start_label(p.spec_key().is_some(), p.task_ref.is_some())
-            })
+            workspace
+                .project(&id)
+                .map(|p| agent_groups::start_label(p.spec_key().is_some(), p.task_ref.is_some()))
         };
         if let Some(label) = start_label {
             let for_start = id.clone();
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::NewAgent,
                 okena_ui::menu::menu_item("agent-menu-start-in-group", "icons/plus.svg", label, &t)
                     .debug_selector(|| "agent-menu-start-in-group".to_string())
                     .on_mouse_down(
@@ -3076,8 +3109,9 @@ impl Sidebar {
                             );
                             cx.notify();
                         }),
-                    ),
-            );
+                    )
+                    .into_any_element(),
+            ));
         }
         // A free-form agent can be kept as a resident; one on a task or a
         // document ends with it.
@@ -3096,7 +3130,8 @@ impl Sidebar {
                 project_id: id.clone(),
                 name: name.clone(),
             };
-            panel = panel.child(
+            items.push((
+                AgentMenuItem::Resident,
                 okena_ui::menu::menu_item(
                     "agent-menu-resident",
                     "icons/bot.svg",
@@ -3111,11 +3146,13 @@ impl Sidebar {
                         this.request_resident_form(connection_id.clone(), form.clone(), cx);
                         cx.notify();
                     }),
-                ),
-            );
+                )
+                .into_any_element(),
+            ));
         }
         let rename_id = id.clone();
-        panel = panel.child(
+        items.push((
+            AgentMenuItem::Rename,
             okena_ui::menu::menu_item("agent-menu-rename", "icons/edit.svg", "Rename", &t)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3123,14 +3160,16 @@ impl Sidebar {
                         this.agent_menu = None;
                         this.start_project_rename(rename_id.clone(), name.clone(), window, cx);
                     }),
-                ),
-        );
+                )
+                .into_any_element(),
+        ));
+        let mut space_rows: Vec<AnyElement> = Vec::new();
         if !destinations.is_empty() {
-            panel = panel.child(okena_ui::menu::menu_section("Move to space", &t));
+            space_rows.push(okena_ui::menu::menu_section("Move to space", &t).into_any_element());
         }
         for (space_id, space_name) in destinations {
             let project_id = id.clone();
-            panel = panel.child(
+            space_rows.push(
                 okena_ui::menu::menu_item(
                     SharedString::from(format!("agent-menu-move-{space_id}")),
                     "icons/folder.svg",
@@ -3148,10 +3187,48 @@ impl Sidebar {
                         this.move_agent_to_space(project_id.clone(), space_id.clone(), cx);
                         cx.notify();
                     }),
-                ),
+                )
+                .into_any_element(),
             );
         }
-        panel = panel.child(
+        if !space_rows.is_empty() {
+            items.push((
+                AgentMenuItem::Space,
+                v_flex().children(space_rows).into_any_element(),
+            ));
+        }
+        // Stopped and moved to the closed agents, as Close on its session panel
+        // does. No confirmation: nothing is lost, and it can be resumed there.
+        let live = self
+            .workspace
+            .read(cx)
+            .project(&id)
+            .is_some_and(|p| !p.is_closed());
+        if live {
+            let for_archive = id.clone();
+            items.push((
+                AgentMenuItem::Archive,
+                okena_ui::menu::menu_item("agent-menu-archive", "icons/history.svg", "Archive", &t)
+                    .debug_selector(|| "agent-menu-archive".to_string())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            this.agent_menu = None;
+                            this.dispatch_action_for_project(
+                                &for_archive,
+                                ActionRequest::AgentClose {
+                                    project_id: for_archive.clone(),
+                                },
+                                cx,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            ));
+        }
+        items.push((
+            AgentMenuItem::Delete,
             okena_ui::menu::menu_item("agent-menu-delete", "icons/trash.svg", "Delete…", &t)
                 .debug_selector(|| "agent-menu-delete".to_string())
                 .on_mouse_down(
@@ -3161,8 +3238,46 @@ impl Sidebar {
                         this.request_session_delete(&id, true, cx);
                         cx.notify();
                     }),
-                ),
-        );
+                )
+                .into_any_element(),
+        ));
+        let chosen = self.sidebar_settings(cx).agent_list.menu;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut after_spaces = false;
+        for item in chosen
+            .arranged()
+            .into_iter()
+            .filter(|item| chosen.shows(*item))
+        {
+            let Some(at) = items.iter().position(|(kind, _)| *kind == item) else {
+                continue;
+            };
+            // What follows the spaces is not one of them.
+            if after_spaces {
+                rows.push(okena_ui::menu::menu_separator(&t).into_any_element());
+            }
+            after_spaces = item == AgentMenuItem::Space;
+            rows.push(items.swap_remove(at).1);
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .debug_selector(|| "agent-menu-empty".to_string())
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_muted))
+                    .child("Nothing to show. Choose items in Settings → Agent List.")
+                    .into_any_element(),
+            );
+        }
+        let panel = okena_ui::menu::context_menu_panel("agent-menu", &t)
+            .min_w(px(180.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.agent_menu = None;
+                cx.notify();
+            }))
+            .children(rows);
         // Deferred so it paints over the cards it was opened from, which come
         // later in the sidebar than this does.
         deferred(anchored().position(at).snap_to_window().child(panel))

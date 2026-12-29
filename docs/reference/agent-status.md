@@ -125,6 +125,13 @@ shown verbatim.
   (`okena_workspace::agent_list_settings`). A card with nothing for its second
   line is one line. With all five off every agent is, one that needs you too:
   its mark and wash say so, without the word.
+- **An agent's menu** — Settings → Agent List → Right-Click Menu turns each
+  item on or off and orders them, by dragging or with the arrows
+  (`okena_workspace::agent_menu_settings`). An item that does not apply to an
+  agent stays out of its menu. The same for every project.
+- **Archive** in an agent's menu is Close on its session panel (`AgentClose`):
+  it stops the agent and moves it to the closed agents, where it can be
+  resumed. Its worktrees and branches stay, and nothing is asked first.
 - **Delete…** in an agent's menu opens the agent on its delete card, as
   `DeleteAgentSession` does; nothing goes until that is confirmed.
 - **Part** — a small mark before an agent's name in the Agents list
