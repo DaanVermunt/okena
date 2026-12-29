@@ -25,8 +25,17 @@ impl Workspace {
         zone: DropZone,
         cx: &mut impl WorkspaceCx,
     ) {
-        // Self-drop check
+        // A pane dropped on itself stays, except at the edge of its tab group.
         if source_terminal_id == target_terminal_id {
+            if source_project_id == target_project_id {
+                self.move_tab_beside_its_group(
+                    focus_manager,
+                    source_project_id,
+                    source_terminal_id,
+                    zone,
+                    cx,
+                );
+            }
             return;
         }
 
@@ -49,6 +58,50 @@ impl Workspace {
                 zone,
                 cx,
             );
+        }
+    }
+
+    /// Take a tab out of its group and put it beside the group: what dropping a
+    /// tab at an edge of its own content does.
+    fn move_tab_beside_its_group(
+        &mut self,
+        focus_manager: &mut FocusManager,
+        project_id: &str,
+        terminal_id: &str,
+        zone: DropZone,
+        cx: &mut impl WorkspaceCx,
+    ) {
+        if zone == DropZone::Center {
+            return;
+        }
+        let Some(mut layout) = self.project(project_id).and_then(|p| p.layout.clone()) else {
+            return;
+        };
+        let Some(path) = layout.find_terminal_path(terminal_id) else {
+            return;
+        };
+        let Some((tab, group_path)) = path.split_last() else {
+            return;
+        };
+        let Some(group) = layout.get_at_path_mut(group_path) else {
+            return;
+        };
+        if !matches!(group, LayoutNode::Tabs { children, .. } if children.len() > 1) {
+            return;
+        }
+        let mut rest = group.clone();
+        let Some(moved) = rest.remove_at_path(&[*tab]) else {
+            return;
+        };
+        *group = Self::build_drop_zone_wrapper(moved, rest, zone);
+        layout.normalize();
+        let focus = layout.find_terminal_path(terminal_id);
+        if let Some(project) = self.project_mut(project_id) {
+            project.layout = Some(layout);
+        }
+        self.notify_data(cx);
+        if let Some(path) = focus {
+            self.set_focused_terminal(focus_manager, project_id.to_string(), path, cx);
         }
     }
 
@@ -826,6 +879,54 @@ mod tests {
                 active_tab: 1,
             }),
         );
+    }
+
+    fn drop_on_itself(layout: LayoutNode, id: &str, zone: DropZone) -> Option<LayoutNode> {
+        let mut ws = workspace(vec![project("p1", layout)]);
+        ws.move_pane(
+            &mut FocusManager::new(),
+            "p1",
+            id,
+            "p1",
+            id,
+            zone,
+            &mut TestCx,
+        );
+        ws.project("p1").unwrap().layout.clone()
+    }
+
+    #[test]
+    fn a_tab_dropped_at_the_edge_of_its_own_content_splits_the_group() {
+        let group = tabs(vec![terminal("a"), start_page("b"), terminal("c")]);
+        let rest = tabs(vec![terminal("a"), terminal("c")]);
+        assert_eq!(
+            drop_on_itself(group.clone(), "b", DropZone::Right),
+            Some(split(vec![rest.clone(), start_page("b")])),
+        );
+        assert_eq!(
+            drop_on_itself(group, "b", DropZone::Left),
+            Some(split(vec![start_page("b"), rest])),
+        );
+        // The last sibling is not left behind in a group of one.
+        assert_eq!(
+            drop_on_itself(
+                tabs(vec![terminal("a"), start_page("b")]),
+                "b",
+                DropZone::Right
+            ),
+            Some(split(vec![terminal("a"), start_page("b")])),
+        );
+    }
+
+    #[test]
+    fn a_pane_dropped_on_itself_stays() {
+        for (layout, zone) in [
+            (tabs(vec![terminal("a"), terminal("b")]), DropZone::Center),
+            (split(vec![terminal("a"), terminal("b")]), DropZone::Left),
+            (terminal("a"), DropZone::Left),
+        ] {
+            assert_eq!(drop_on_itself(layout.clone(), "a", zone), Some(layout));
+        }
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! The page is a native view placed over the window, so it does not follow
 //! GPUI's painting by itself: it has to be hidden when its tab leaves the
 //! screen, and whenever something of okena's own has to be reached beneath it
-//! (a dialog, the drop zones of a drag).
+//! (a dialog, the targets of an explicit move). Only `deferred` elements are
+//! drawn above it, which the drop zones of a drag are.
 //!
 //! Views are kept per window and page, not on the layout container showing
 //! them, because moving a tab makes a new container: the page keeps running
@@ -15,6 +16,7 @@ use gpui_component::{h_flex, v_flex};
 use okena_core::api::ArtifactPage;
 use okena_files::theme::theme;
 use okena_ui::icon_button::icon_button;
+use okena_ui::resize_handle::HANDLE_OVERHANG;
 use okena_ui::tokens::ui_text_ms;
 use okena_workspace::state::{WindowId, Workspace};
 use std::collections::HashMap;
@@ -311,7 +313,10 @@ impl Render for ArtifactView {
                     .child(message),
             ),
             #[cfg(target_os = "macos")]
-            None => body.children(self.web.clone()),
+            None => body
+                .px(px(HANDLE_OVERHANG))
+                .pb(px(HANDLE_OVERHANG))
+                .children(self.web.clone()),
             #[cfg(not(target_os = "macos"))]
             None => body,
         };

@@ -34,8 +34,12 @@ in the browser. The web view does not share the browser's logins.
 
 The web view is a native view above the window's own drawing
 (`okena-views-terminal/src/layout/artifact_page.rs`). Only `deferred` GPUI
-elements are drawn over it, which menus, dropdowns and the raised info panel
-are. Dialogs and drop zones are not, so the page is hidden while one is in use.
+elements are drawn over it, which menus, dropdowns, the raised info panel and
+the drop zones of a dragged tab are. Dialogs and the targets of **Move Terminal**
+are not, so the page is hidden while one is in use.
+
+It also takes every press inside its bounds, so it stays a few pixels from the
+edges of its pane, where the resize handles are.
 
 ## Where it works
 

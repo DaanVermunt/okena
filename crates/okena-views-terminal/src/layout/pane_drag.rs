@@ -41,14 +41,27 @@ pub(super) fn is_move_target(source: &PaneDrag, target_terminal_id: Option<&str>
     target_terminal_id.is_some_and(|target| target != source.terminal_id)
 }
 
+/// Whether dropping `drag` on `zone` of the pane `target` changes anything. A
+/// pane is no target for itself, except that a tab dropped at an edge of its
+/// own content leaves its group and lands beside it.
+pub(super) fn accepts_drop(
+    drag: &PaneDrag,
+    target: Option<&str>,
+    zone: DropZone,
+    in_tab_group: bool,
+) -> bool {
+    is_move_target(drag, target) || (target.is_some() && in_tab_group && zone != DropZone::Center)
+}
+
 /// Ghost view rendered while dragging a terminal pane.
 pub struct PaneDragView {
     label: String,
+    icon: &'static str,
 }
 
 impl PaneDragView {
-    pub fn new(label: String) -> Self {
-        Self { label }
+    pub fn new(label: String, icon: &'static str) -> Self {
+        Self { label, icon }
     }
 }
 
@@ -72,7 +85,7 @@ impl Render for PaneDragView {
                     .gap(px(6.0))
                     .child(
                         svg()
-                            .path("icons/terminal.svg")
+                            .path(self.icon)
                             .size(px(12.0))
                             .text_color(rgb(t.success)),
                     )
@@ -86,7 +99,7 @@ pub use okena_workspace::state::DropZone;
 
 #[cfg(test)]
 mod tests {
-    use super::{PaneDrag, is_move_target};
+    use super::{DropZone, PaneDrag, accepts_drop, is_move_target};
 
     fn source() -> PaneDrag {
         PaneDrag {
@@ -104,5 +117,31 @@ mod tests {
         assert!(!is_move_target(&source, None));
         assert!(!is_move_target(&source, Some("source")));
         assert!(is_move_target(&source, Some("target")));
+    }
+
+    #[test]
+    fn a_tab_can_be_dropped_at_the_edges_of_its_own_content() {
+        let source = source();
+
+        assert!(accepts_drop(&source, Some("source"), DropZone::Right, true));
+        assert!(!accepts_drop(
+            &source,
+            Some("source"),
+            DropZone::Center,
+            true
+        ));
+        assert!(!accepts_drop(
+            &source,
+            Some("source"),
+            DropZone::Right,
+            false
+        ));
+        assert!(!accepts_drop(&source, None, DropZone::Right, true));
+        assert!(accepts_drop(
+            &source,
+            Some("target"),
+            DropZone::Center,
+            false
+        ));
     }
 }

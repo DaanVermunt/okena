@@ -4,7 +4,7 @@ use crate::ActionDispatch;
 use crate::layout::navigation::{
     NavigationDirection, PaneNavigator, deregister_pane_bounds, register_pane_bounds,
 };
-use crate::layout::pane_drag::{DropZone, PaneDrag, PaneMoveState, is_move_target};
+use crate::layout::pane_drag::{DropZone, PaneDrag, PaneMoveState, accepts_drop, is_move_target};
 use crate::layout::pane_view::PaneViews;
 use crate::layout::split_pane::{ActiveDrag, render_split_divider};
 use crate::layout::terminal_pane::TerminalPane;
@@ -472,9 +472,8 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
 
         let t = theme(cx);
         let artifact = page.artifact.as_deref().map(|artifact| {
-            // Okena's dialogs and drop zones are drawn beneath a native view.
+            // Okena's dialogs and move targets are drawn beneath a native view.
             let covered = self.focus_manager.read(cx).is_modal()
-                || cx.has_active_drag()
                 || self.pane_move.read(cx).source().is_some();
             let workspace = self.workspace.clone();
             let local = workspace
@@ -784,19 +783,33 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             container = container.child(self.render_standalone_tab_bar(window, cx));
         }
 
+        // What is deferred is drawn above an artifact's native view, so the page
+        // stays in sight while a tab is dragged over it.
+        let raised = cx.has_active_drag()
+            && start_page
+                .as_ref()
+                .is_some_and(|page| page.artifact.is_some());
+        let zones = self
+            .render_drop_zones(pane_id, in_tab_group, cx, &self.active_drag.clone())
+            .into_any_element();
         container.child(
             div()
                 .flex_1()
                 .min_h_0()
                 .relative()
                 .children(content)
-                .child(self.render_drop_zones(pane_id, cx, &self.active_drag.clone())),
+                .child(if raised {
+                    deferred(zones).into_any_element()
+                } else {
+                    zones
+                }),
         )
     }
 
     fn render_drop_zones(
         &self,
         terminal_id: Option<String>,
+        in_tab_group: bool,
         cx: &mut Context<Self>,
         active_drag: &ActiveDrag,
     ) -> impl IntoElement {
@@ -814,6 +827,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 let zone_id = format!("drop-zone-{}-{:?}", id_suffix, zone);
                 let pid = project_id.clone();
                 let this_tid = tid.clone();
+                let hovered_tid = tid.clone();
                 let active_drag_for_hover = active_drag.clone();
                 let active_drag_for_drop = active_drag.clone();
                 let dispatcher_for_drop = dispatcher.clone();
@@ -831,8 +845,10 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
 
                 let element = div()
                     .id(ElementId::Name(zone_id.into()))
-                    .drag_over::<PaneDrag>(move |style, _, _, _| {
-                        if active_drag_for_hover.borrow().is_some() {
+                    .drag_over::<PaneDrag>(move |style, drag, _, _| {
+                        if active_drag_for_hover.borrow().is_some()
+                            || !accepts_drop(drag, hovered_tid.as_deref(), zone, in_tab_group)
+                        {
                             return style;
                         }
                         style.bg(highlight)
@@ -844,7 +860,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                             if active_drag_for_drop.borrow().is_some() {
                                 return;
                             }
-                            if Some(drag.terminal_id.as_str()) == this_tid.as_deref() {
+                            if !accepts_drop(drag, this_tid.as_deref(), zone, in_tab_group) {
                                 return;
                             }
                             if let Some(ref target_id) = this_tid

@@ -4,6 +4,10 @@ use std::rc::Rc;
 
 const DIVIDER_SIZE: f32 = 1.0;
 const HANDLE_HITBOX_SIZE: f32 = 9.0;
+/// How far a handle can be grabbed beside its line. A native view has to stay
+/// this far from the edges of its pane: it takes every press on it, also those
+/// meant for a handle.
+pub const HANDLE_OVERHANG: f32 = (HANDLE_HITBOX_SIZE - DIVIDER_SIZE) / 2.0;
 
 type DragStartCallback = Rc<RefCell<Option<Box<dyn FnOnce(Point<Pixels>, Modifiers, &mut App)>>>>;
 
@@ -97,7 +101,7 @@ impl Element for ResizeHandle {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let expand = px((HANDLE_HITBOX_SIZE - DIVIDER_SIZE) / 2.0);
+        let expand = px(HANDLE_OVERHANG);
         let hitbox_bounds = if self.is_horizontal {
             Bounds::new(
                 point(bounds.origin.x, bounds.origin.y - expand),

@@ -619,7 +619,8 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                             terminal_name: tab_label.clone(),
                         },
                         move |drag, _position, _window, cx| {
-                            cx.new(|_| PaneDragView::new(drag.terminal_name.clone()))
+                            let icon = artifact_icon.unwrap_or("icons/terminal.svg");
+                            cx.new(|_| PaneDragView::new(drag.terminal_name.clone(), icon))
                         },
                     )
                 })
