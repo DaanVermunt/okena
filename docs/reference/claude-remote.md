@@ -42,7 +42,8 @@ channel attached; `claude_sessions` in `GET /v1/state`) or has an open dialog
   (`okena-views-terminal/src/layout/pane_view.rs`). None of the chat's keys
   reach the terminal. Prompts
   show in a hairline box (a long one, such as the session's brief, folds to
-  its start), Claude's text as Markdown with a copy button on each reply and
+  its start), Claude's text as Markdown (a table wider than the chat scrolls
+  sideways in its place) with a copy button on each reply and
   each code block under the pointer, and consecutive tool calls fold into one
   line ("Read 3
   files, ran 1 command") that opens to each call and its result's first line.

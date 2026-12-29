@@ -6,7 +6,7 @@ use crate::theme::theme;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::v_flex;
-use okena_markdown::{MarkdownDocument, RenderedNode};
+use okena_markdown::{MarkdownDocument, RenderedNode, ScrollingTable};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -85,13 +85,14 @@ pub(crate) fn markdown_blocks(doc: &MarkdownDocument, cx: &App) -> Vec<AnyElemen
                         .bg(rgb(t.bg_secondary))
                         .children(lines.into_iter().map(|line| line.div))
                         .into_any_element(),
-                    RenderedNode::Table { header, rows } => v_flex()
-                        .w_full()
-                        .children(header.into_iter().chain(rows).map(|row| row.div))
-                        .into_any_element(),
+                    RenderedNode::Table { header, rows } => {
+                        ScrollingTable::new("table", header.into_iter().chain(rows).map(|row| row.div))
+                            .into_any_element()
+                    }
                 };
                 Some(
                     div()
+                        .id(("markdown-block", idx))
                         .w_full()
                         .pt(above)
                         .pb(below)

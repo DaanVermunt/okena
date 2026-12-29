@@ -13,7 +13,7 @@ use okena_core::extension::{
     ExtBadge, ExtField, ExtForm, ExtNode, ExtView, FieldFormat, decode_file_input,
     looks_like_markdown, sanitize_open_url,
 };
-use okena_markdown::{MarkdownDocument, RenderedNode};
+use okena_markdown::{MarkdownDocument, RenderedNode, ScrollingTable};
 use okena_ui::icon_button::icon_button_sized;
 use okena_ui::theme::{ThemeColors, theme};
 use okena_ui::tokens::{ui_text, ui_text_md, ui_text_ms, ui_text_sm};
@@ -236,18 +236,19 @@ pub(crate) fn render_markdown(pane: &mut ExtensionPane, text: &str, cx: &mut Con
                 .font_family("monospace")
                 .children(lines.into_iter().map(|line| line.div))
                 .into_any_element(),
-            RenderedNode::Table { header, rows } => v_flex()
-                .w_full()
-                .children(header.into_iter().chain(rows).map(|row| {
+            RenderedNode::Table { header, rows } => {
+                let rows = header.into_iter().chain(rows).map(|row| {
                     runs.extend(row.text_runs);
                     row.div
-                }))
-                .into_any_element(),
+                });
+                ScrollingTable::new("table", rows).into_any_element()
+            }
         };
         runs.retain(|run| run.link().is_some());
         let last = i + 1 == doc.node_count();
         Some(
             div()
+                .id(("markdown-block", i))
                 .w_full()
                 .pt(above)
                 .when(!last, |d| d.pb(below))
@@ -262,7 +263,9 @@ pub(crate) fn render_markdown(pane: &mut ExtensionPane, text: &str, cx: &mut Con
                 .child(block),
         )
     });
-    v_flex().w_full().children(blocks.collect::<Vec<_>>()).into_any_element()
+    // A pane shows several of these: the text tells one's tables from another's.
+    let id = ElementId::Name(format!("markdown-{:p}", std::rc::Rc::as_ptr(&doc)).into());
+    v_flex().id(id).w_full().children(blocks.collect::<Vec<_>>()).into_any_element()
 }
 
 pub(crate) fn render_image(
