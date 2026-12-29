@@ -1473,6 +1473,88 @@ fn a_project_shows_its_cards_its_own_way(cx: &mut TestAppContext) {
     ));
 }
 
+struct NoTransport;
+
+impl okena_terminal::terminal::TerminalTransport for NoTransport {
+    fn send_input(&self, _: &str, _: &[u8]) {}
+    fn resize(&self, _: &str, _: u16, _: u16) {}
+    fn uses_mouse_backend(&self) -> bool {
+        false
+    }
+}
+
+#[gpui::test]
+fn a_card_with_nothing_for_its_second_line_is_one_line(cx: &mut TestAppContext) {
+    use okena_workspace::settings::{AgentCardPart, AgentListSettings};
+    let mut data = agents_data();
+    let mut asks = agent("asks", false);
+    asks.agent = Some(
+        serde_json::from_value(serde_json::json!({
+            "loop": { "goal": "merged", "phase": "failed", "question": "which one?" },
+        }))
+        .unwrap(),
+    );
+    asks.layout = Some(
+        serde_json::from_value(serde_json::json!({ "type": "terminal", "terminal_id": "t" }))
+            .unwrap(),
+    );
+    for session in [asks, with_pr("open", "T-2", "Open")] {
+        data.project_order.push(session.id.clone());
+        data.projects.push(session);
+    }
+    let (sidebar, _actions, vcx) =
+        draw_with_list_settings(cx, data, AgentListSettings::default());
+    // Only a running agent asks for you.
+    vcx.update(|_, cx| {
+        let terminal = okena_terminal::terminal::Terminal::new(
+            "t".to_string(),
+            Default::default(),
+            std::sync::Arc::new(NoTransport),
+            String::new(),
+        );
+        let terminals = sidebar.read(cx).terminals.clone();
+        terminals.lock().insert("t".to_string(), std::sync::Arc::new(terminal));
+        sidebar.update(cx, |_, cx| cx.notify());
+    });
+    vcx.run_until_parked();
+    let row = |vcx: &mut VisualTestContext, id: &str| {
+        let card: &'static str = Box::leak(format!("agent-card-{id}").into_boxed_str());
+        let line: &'static str = Box::leak(format!("agent-details-{id}").into_boxed_str());
+        let height = vcx.debug_bounds(card).expect(card).size.height;
+        (height, vcx.debug_bounds(line).is_some())
+    };
+    let show_only = |vcx: &mut VisualTestContext, shown: &[AgentCardPart]| {
+        let mut settings = AgentListSettings::default();
+        for part in AgentCardPart::FIELDS {
+            settings.card.set(part, Some(shown.contains(&part)));
+        }
+        vcx.update(|_, cx| {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_get_settings(Box::new(move |_| super::SidebarSettings {
+                    agent_list: settings.clone(),
+                    ..Default::default()
+                }));
+                cx.notify();
+            })
+        });
+        vcx.run_until_parked();
+    };
+    let (two_lines, has_details) = row(vcx, "u1");
+    assert!(has_details);
+
+    show_only(vcx, &[AgentCardPart::PullRequest]);
+    assert!(row(vcx, "open").1, "it has a pull request to show");
+    assert!(row(vcx, "asks").1, "one that needs you says so");
+    assert!(!row(vcx, "u1").1, "nothing to show");
+
+    show_only(vcx, &[]);
+    for id in ["u1", "open", "asks"] {
+        let (height, has_details) = row(vcx, id);
+        assert!(!has_details, "{id}");
+        assert!(height < two_lines, "{id} is one line");
+    }
+}
+
 #[gpui::test]
 fn a_project_sorts_its_section_its_own_way(cx: &mut TestAppContext) {
     use okena_workspace::{settings::AgentListSettings, state::AgentSortMode};

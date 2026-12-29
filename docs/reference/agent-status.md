@@ -117,11 +117,14 @@ shown verbatim.
   A merged session whose agent is not at work, with no other open session on
   its tasks, also gets a trash button that deletes it and its worktrees in one
   click; a worktree with uncommitted changes is kept and named.
-- **What a card shows** — Settings → Agent List turns the coding agent, status,
-  ticket and pull request on a card on or off, and puts Settle, Snooze and
+- **What a card shows** — Settings → Agent List turns the role (with the
+  spec), coding agent, status, ticket and pull request on a card on or off, and
+  puts Settle, Snooze and
   Delete once merged on it as buttons. With a project picked, the same options
   and the sort of its section apply to the agents listed under it only
-  (`okena_workspace::agent_list_settings`).
+  (`okena_workspace::agent_list_settings`). A card with nothing for its second
+  line is one line. With all five off every agent is, one that needs you too:
+  its mark and wash say so, without the word.
 - **Delete…** in an agent's menu opens the agent on its delete card, as
   `DeleteAgentSession` does; nothing goes until that is confirmed.
 - **Part** — a small mark before an agent's name in the Agents list

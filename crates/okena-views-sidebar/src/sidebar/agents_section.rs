@@ -593,32 +593,37 @@ impl Sidebar {
         )
     }
 
-    /// One agent as a two-line row: a mark for what it is doing, its name, a
-    /// server icon when it runs on another machine, and how long ago it was
-    /// active; then its ticket or kind, its OpenSpec change, its state and
-    /// what it last said. Repositories, memory and tokens are on hover.
-    ///
-    /// An agent that wants you gets a coloured mark, state and a faint wash,
-    /// so a list of ten reads as "these two".
+    /// Whether the card's primary badge is already the coding agent itself
+    /// (free-form custom session with no ticket shown), so Line 2 should not
+    /// repeat it.
+    fn badge_is_coding_agent(
+        row: &SessionRow,
+        shows: &impl Fn(AgentCardPart) -> bool,
+    ) -> bool {
+        !(row.orchestrator && shows(AgentCardPart::Role))
+            && (row.tickets.is_empty() || !shows(AgentCardPart::Ticket))
+            && row.role == AgentRole::Custom
+            && row.agent.is_some()
+            && shows(AgentCardPart::Agent)
+    }
+
+    /// Whether the settings turn every field off: the agent is one line, and
+    /// only its mark and wash say what state it is in.
+    fn is_bare(shows: &impl Fn(AgentCardPart) -> bool) -> bool {
+        !AgentCardPart::FIELDS.into_iter().any(shows)
+    }
+
     /// The card's badge: its ticket's key when it works on one, its kind
     /// otherwise. More tickets add a "+N" whose tooltip lists them all; the
     /// key alone shows the ticket's title on hover.
-    /// Whether the card's primary badge is already the coding agent itself
-    /// (free-form custom session with no ticket), so Line 2 should not repeat it.
-    fn badge_is_coding_agent(row: &SessionRow) -> bool {
-        !row.orchestrator
-            && row.tickets.is_empty()
-            && row.role == AgentRole::Custom
-            && row.agent.is_some()
-    }
-
+    /// `None` when the settings leave nothing to say.
     fn render_agent_badge(
         &self,
         row: &SessionRow,
         kind_color: u32,
         shows: &impl Fn(AgentCardPart) -> bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let t = theme(cx);
         // Plain monospaced text in the kind's colour, like a run's number:
         // the row's second line is read, not scanned for pills.
@@ -630,24 +635,26 @@ impl Sidebar {
                 .text_color(rgb(kind_color))
                 .child(text)
         };
-        if row.orchestrator {
-            return div()
-                .flex_shrink_0()
-                .text_size(ui_text_ms(cx))
-                .font_family("monospace")
-                .text_color(rgb(t.term_magenta))
-                .child("orchestrator")
-                .into_any_element();
+        if row.orchestrator && shows(AgentCardPart::Role) {
+            return Some(
+                div()
+                    .flex_shrink_0()
+                    .text_size(ui_text_ms(cx))
+                    .font_family("monospace")
+                    .text_color(rgb(t.term_magenta))
+                    .child("orchestrator")
+                    .into_any_element(),
+            );
         }
         let ticket = row.tickets.first().filter(|_| shows(AgentCardPart::Ticket));
         let Some((key, _)) = ticket else {
-            if row.role == AgentRole::Custom
-                && shows(AgentCardPart::Agent)
+            if Self::badge_is_coding_agent(row, shows)
                 && let Some(agent) = row.agent.as_deref()
             {
-                return render_coding_agent_chip(agent, kind_color, cx);
+                return Some(render_coding_agent_chip(agent, kind_color, cx));
             }
-            return chip(row.role.badge().to_string()).into_any_element();
+            return shows(AgentCardPart::Role)
+                .then(|| chip(row.role.badge().to_string()).into_any_element());
         };
         let tip: SharedString = row
             .tickets
@@ -663,30 +670,32 @@ impl Sidebar {
             .join("\n")
             .into();
         let more = row.tickets.len() - 1;
-        h_flex()
-            .id(SharedString::from(format!("agent-tickets-{}", row.info.id)))
-            .debug_selector(|| format!("agent-tickets-{}", row.info.id))
-            .flex_shrink_0()
-            .gap(px(3.0))
-            .items_center()
-            .child(chip(key.clone()))
-            .when(more > 0, |d| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(4.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(okena_ui::theme::with_alpha(kind_color, 0.4))
-                        .text_size(ui_text_ms(cx))
-                        .text_color(rgb(t.text_secondary))
-                        .child(format!("+{more}")),
-                )
-            })
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-            })
-            .into_any_element()
+        Some(
+            h_flex()
+                .id(SharedString::from(format!("agent-tickets-{}", row.info.id)))
+                .debug_selector(|| format!("agent-tickets-{}", row.info.id))
+                .flex_shrink_0()
+                .gap(px(3.0))
+                .items_center()
+                .child(chip(key.clone()))
+                .when(more > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(okena_ui::theme::with_alpha(kind_color, 0.4))
+                            .text_size(ui_text_ms(cx))
+                            .text_color(rgb(t.text_secondary))
+                            .child(format!("+{more}")),
+                    )
+                })
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .into_any_element(),
+        )
     }
 
     /// What `row`'s card shows, by the settings of the project it is listed
@@ -934,6 +943,7 @@ impl Sidebar {
         let attention = row.card.wants_attention();
         let focused = row.focused;
         let shows = self.card_shows(row, cx);
+        let says_state = shows(AgentCardPart::Status) || (attention && !Self::is_bare(&shows));
         let key = row
             .tickets
             .first()
@@ -1022,7 +1032,7 @@ impl Sidebar {
                     .flatten(),
             )
             .children(self.render_quick_actions(row, &shows, cx))
-            .children((attention || shows(AgentCardPart::Status)).then(|| {
+            .children(says_state.then(|| {
                 div()
                     .flex_shrink_0()
                     .px(px(4.0))
@@ -1180,6 +1190,100 @@ impl Sidebar {
             .into_any_element()
     }
 
+    /// A card's second line: ticket or kind, coding agent, pull requests,
+    /// change, state, and what it said. Empty when the settings leave nothing
+    /// of it, and the card is one line.
+    fn render_card_details(
+        &self,
+        row: &SessionRow,
+        body: Option<String>,
+        shows: &impl Fn(AgentCardPart) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = theme(cx);
+        let attention = row.card.wants_attention();
+        let mut out: Vec<AnyElement> = Vec::new();
+        // A dot goes between two parts, never before the first.
+        let dot = |out: &mut Vec<AnyElement>| {
+            if !out.is_empty() {
+                out.push(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(t.text_muted))
+                        .child("·")
+                        .into_any_element(),
+                );
+            }
+        };
+        out.extend(self.render_agent_badge(row, role_color(row.role, &t), shows, cx));
+        if shows(AgentCardPart::Agent)
+            && !Self::badge_is_coding_agent(row, shows)
+            && let Some(agent) = row.agent.as_deref()
+        {
+            dot(&mut out);
+            out.push(render_coding_agent_chip(agent, t.text_muted, cx));
+        }
+        if shows(AgentCardPart::PullRequest)
+            && let Some(chip) = self.render_pr_chip(row, cx)
+        {
+            dot(&mut out);
+            out.push(chip);
+        }
+        if shows(AgentCardPart::Role)
+            && let Some(change) = &row.spec
+        {
+            out.push(
+                div()
+                    .flex_shrink_1()
+                    .min_w(px(30.0))
+                    .max_w(px(110.0))
+                    .truncate()
+                    .font_family("monospace")
+                    .text_color(rgb(t.term_cyan))
+                    .child(change.clone())
+                    .into_any_element(),
+            );
+        }
+        if shows(AgentCardPart::Status) || (attention && !Self::is_bare(shows)) {
+            dot(&mut out);
+            out.push(
+                div()
+                    .flex_shrink_0()
+                    .when(attention, |d| d.font_weight(FontWeight::MEDIUM))
+                    .text_color(rgb(if attention {
+                        Self::card_color(row.card, &t)
+                    } else {
+                        t.text_muted
+                    }))
+                    .child(row.card.label())
+                    .into_any_element(),
+            );
+        }
+        if shows(AgentCardPart::Status)
+            && let Some(text) = body
+        {
+            dot(&mut out);
+            out.push(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(t.text_secondary))
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// One agent as a two-line row: a mark for what it is doing, its name, a
+    /// server icon when it runs on another machine, and how long ago it was
+    /// active; then its ticket or kind, its OpenSpec change, its state and
+    /// what it last said. Repositories, memory and tokens are on hover.
+    ///
+    /// An agent that wants you gets a coloured mark, state and a faint wash,
+    /// so a list of ten reads as "these two".
+    /// With nothing for its second line it is one line.
     pub(super) fn render_agent_card(
         &self,
         row: &SessionRow,
@@ -1191,8 +1295,6 @@ impl Sidebar {
         let id = row.info.id.clone();
         let renaming = is_renaming(&self.project_rename, &id);
         let name = row.info.name.clone();
-        let role = row.role;
-        let kind_color = role_color(role, &t);
         let state_color = Self::card_color(row.card, &t);
         let attention = row.card.wants_attention();
         let focused = row.focused;
@@ -1272,6 +1374,9 @@ impl Sidebar {
                 lines.push(text.clone());
             }
             let mut facts: Vec<String> = Vec::new();
+            if Self::is_bare(&shows) {
+                facts.push(row.card.label().to_string());
+            }
             if let Some(agent) = &row.agent {
                 facts.push(okena_core::agents::display_name(agent));
             }
@@ -1292,12 +1397,7 @@ impl Sidebar {
             }
             lines.join("\n").into()
         };
-        let dot = || {
-            div()
-                .flex_shrink_0()
-                .text_color(rgb(t.text_muted))
-                .child("·")
-        };
+        let details = self.render_card_details(row, body, &shows, cx);
         h_flex()
             .id(SharedString::from(format!("agent-session-{id}")))
             .relative()
@@ -1374,80 +1474,19 @@ impl Sidebar {
                                     .child(ago)
                             })),
                     )
-                    // Line 2: ticket or kind, coding agent, change, state, and what it said.
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(ui_text_ms(cx))
-                            .child(self.render_agent_badge(row, kind_color, &shows, cx))
-                            .children(
-                                (!Self::badge_is_coding_agent(row) && shows(AgentCardPart::Agent))
-                                    .then_some(row.agent.as_deref())
-                                    .flatten()
-                                    .map(|agent| {
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(dot())
-                                            .child(render_coding_agent_chip(agent, t.text_muted, cx))
-                                    }),
-                            )
-                            .children(shows(AgentCardPart::PullRequest).then(|| {
-                                self.render_pr_chip(row, cx)
-                            }).flatten().map(|chip| {
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(dot())
-                                    .child(chip)
-                            }))
-                            .children(row.spec.as_ref().map(|change| {
-                                div()
-                                    .flex_shrink_1()
-                                    .min_w(px(30.0))
-                                    .max_w(px(110.0))
-                                    .truncate()
-                                    .font_family("monospace")
-                                    .text_color(rgb(t.term_cyan))
-                                    .child(change.clone())
-                            }))
-                            .children((attention || shows(AgentCardPart::Status)).then(|| {
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap(px(5.0))
-                                    .child(dot())
-                                    .child(
-                                        div()
-                                            .when(attention, |d| d.font_weight(FontWeight::MEDIUM))
-                                            .text_color(rgb(if attention {
-                                                state_color
-                                            } else {
-                                                t.text_muted
-                                            }))
-                                            .child(row.card.label()),
-                                    )
-                            }))
-                            .children(body.clone().filter(|_| shows(AgentCardPart::Status)).map(|text| {
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(5.0))
-                                    .child(dot())
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(rgb(t.text_secondary))
-                                            .child(text),
-                                    )
-                            })),
-                    ),
+                    // Line 2, unless there is nothing to put on it.
+                    .when(!details.is_empty(), |d| {
+                        d.child(
+                            h_flex()
+                                .debug_selector(|| format!("agent-details-{}", row.info.id))
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(ui_text_ms(cx))
+                                .children(details),
+                        )
+                    }),
             )
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)

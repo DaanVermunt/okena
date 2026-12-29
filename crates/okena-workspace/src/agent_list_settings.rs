@@ -40,6 +40,7 @@ impl AgentListDefaultView {
 /// One thing a card shows or offers, on or off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentCardPart {
+    Role,
     Agent,
     Status,
     Ticket,
@@ -50,11 +51,13 @@ pub enum AgentCardPart {
 }
 
 impl AgentCardPart {
-    pub const FIELDS: [Self; 4] = [Self::Agent, Self::Status, Self::Ticket, Self::PullRequest];
+    pub const FIELDS: [Self; 5] =
+        [Self::Role, Self::Agent, Self::Status, Self::Ticket, Self::PullRequest];
     pub const ACTIONS: [Self; 3] = [Self::Settle, Self::Snooze, Self::DeleteMerged];
 
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Role => "role",
             Self::Agent => "agent",
             Self::Status => "status",
             Self::Ticket => "ticket",
@@ -67,6 +70,7 @@ impl AgentCardPart {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Role => "Role",
             Self::Agent => "Agent Type",
             Self::Status => "Status",
             Self::Ticket => "Ticket",
@@ -79,8 +83,9 @@ impl AgentCardPart {
 
     pub const fn describe(self) -> &'static str {
         match self {
+            Self::Role => "What it is here (agent, orchestrator, …) and the spec it works on. With this and all below off, a card is one line",
             Self::Agent => "Which coding agent runs in it: Claude, Codex, opencode, …",
-            Self::Status => "Its state in a word and what it last said. One that needs you always says so",
+            Self::Status => "Its state in a word and what it last said. One that needs you says so anyway, unless its card is one line",
             Self::Ticket => "The key of the ticket it works on",
             Self::PullRequest => "Its pull request, coloured by how far it is",
             Self::Settle => "On an agent that asks for you: mark it seen until it does something new",
@@ -98,6 +103,8 @@ impl AgentCardPart {
 /// The parts somebody chose; one left out follows what is above it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCardParts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +124,7 @@ pub struct AgentCardParts {
 impl AgentCardParts {
     fn slot(&mut self, part: AgentCardPart) -> &mut Option<bool> {
         match part {
+            AgentCardPart::Role => &mut self.role,
             AgentCardPart::Agent => &mut self.agent,
             AgentCardPart::Status => &mut self.status,
             AgentCardPart::Ticket => &mut self.ticket,
