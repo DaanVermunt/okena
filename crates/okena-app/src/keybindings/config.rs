@@ -232,6 +232,33 @@ impl KeybindingConfig {
             vec![KeybindingEntry::new("s", diff_context)],
         );
 
+        // Everything else inside the diff.
+        for action in okena_views_git::diff_viewer::DIFF_ACTIONS {
+            let entries = action
+                .keys
+                .iter()
+                .flat_map(|key| match key.strip_prefix("cmd-") {
+                    Some(rest) => vec![
+                        cmd_default(*key, Some(action.context)),
+                        ctrl_default(format!("ctrl-{rest}"), Some(action.context)),
+                    ],
+                    None => vec![KeybindingEntry::new(*key, Some(action.context))],
+                })
+                .collect();
+            bindings.insert(action.id.to_string(), entries);
+        }
+
+        // Open or close the two diffs.
+        for (action, mac, other) in [
+            ("ShowDiffViewer", "cmd-shift-g", "ctrl-shift-g"),
+            ("ReviewChanges", "cmd-shift-r", "ctrl-shift-r"),
+        ] {
+            bindings.insert(
+                action.to_string(),
+                vec![cmd_default(mac, None), ctrl_default(other, None)],
+            );
+        }
+
         // Fullscreen keybindings
         bindings.insert(
             "ToggleFullscreen".to_string(),

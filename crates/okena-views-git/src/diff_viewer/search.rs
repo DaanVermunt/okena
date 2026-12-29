@@ -87,12 +87,7 @@ impl DiffViewer {
             DiffViewMode::Unified => cell,
             DiffViewMode::SideBySide => cell / 2,
         };
-        if self.wrap_lines {
-            self.wrapped_list.scroll_to_reveal_item(item);
-        } else {
-            self.scroll_handle
-                .scroll_to_item(item, ScrollStrategy::Center);
-        }
+        self.scroll_to_row(item, ScrollStrategy::Center);
     }
 
     /// Recompute matches if content / query / case changed, then render the bar.

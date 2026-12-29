@@ -131,6 +131,32 @@ impl ProjectInspector {
         cx.notify();
     }
 
+    /// Close when this shows the uncommitted changes of `project_id`, or its
+    /// diff against the base branch. Returns whether it did.
+    pub fn close_diff(
+        &mut self,
+        project_id: &str,
+        against_base: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(InspectorScreen::Diff(viewer)) = self.screens.last().cloned() else {
+            return false;
+        };
+        let is_same = {
+            let viewer = viewer.read(cx);
+            self.context.project_id == project_id
+                && if against_base {
+                    viewer.is_against_base()
+                } else {
+                    viewer.is_uncommitted()
+                }
+        };
+        if is_same {
+            viewer.update(cx, |viewer, cx| viewer.close(cx));
+        }
+        is_same
+    }
+
     pub fn set_detached(&mut self, detached: bool, cx: &mut Context<Self>) {
         if self.is_detached == detached {
             return;

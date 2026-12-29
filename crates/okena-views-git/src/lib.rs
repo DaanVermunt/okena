@@ -7,6 +7,7 @@ pub mod diff_viewer;
 pub mod git_header;
 pub mod history;
 pub mod project_header;
+pub mod review_store;
 pub mod settings;
 pub mod simple_input;
 pub mod worktree_dialog;
@@ -17,7 +18,33 @@ gpui::actions!(
         Cancel,
         ToggleDiffLineWrap,
         ToggleDiffIgnoreWhitespace,
-        ToggleDiffViewMode
+        ToggleDiffViewMode,
+        // The rest of the diff's commands: see `diff_viewer::DIFF_ACTIONS`.
+        DiffMoveUp,
+        DiffMoveDown,
+        DiffMoveLeft,
+        DiffMoveRight,
+        DiffSwitchPane,
+        DiffOpen,
+        DiffNextChange,
+        DiffPreviousChange,
+        DiffNextUnviewed,
+        DiffPreviousUnviewed,
+        DiffHalfPageDown,
+        DiffHalfPageUp,
+        DiffTop,
+        DiffBottom,
+        DiffToggleViewed,
+        DiffSelectLines,
+        DiffComment,
+        DiffSendReview,
+        DiffFilterFiles,
+        DiffSearchAll,
+        DiffToggleStaged,
+        DiffOlderRevision,
+        DiffNewerRevision,
+        DiffShowKeys,
+        DiffClose
     ]
 );
 

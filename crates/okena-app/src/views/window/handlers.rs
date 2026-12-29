@@ -618,6 +618,70 @@ impl WindowView {
     /// Resolve the focused terminal_id from this window's focus_manager and the
     /// project layout. Returns (project_id, terminal_id) or None if no terminal
     /// is focused or the path doesn't lead to a Terminal node with an assigned id.
+    /// Open the diff of the focused project, or close it when that is what is
+    /// open: its uncommitted changes, or (`against_base`) its branch against
+    /// the base branch.
+    pub(super) fn toggle_diff(&mut self, against_base: bool, cx: &mut Context<Self>) {
+        let target = {
+            let fm = self.focus_manager.read(cx);
+            let ws = self.workspace.read(cx);
+            let project_id = fm
+                .focused_terminal_state()
+                .map(|focused| focused.project_id)
+                .or_else(|| {
+                    ws.visible_projects(
+                        self.window_id,
+                        fm.focused_project_id(),
+                        fm.is_focus_individual(),
+                    )
+                    .first()
+                    .map(|project| project.id.clone())
+                });
+            project_id
+                .filter(|id| ws.project(id).is_some())
+                .map(|project_id| {
+                    // The base comes over the wire (`ApiGitStatus.review_base`):
+                    // the daemon owns the repo, and on a genuinely remote one
+                    // the path isn't on this machine to resolve against anyway.
+                    let base = against_base
+                        .then(|| ws.remote_snapshot(&project_id))
+                        .flatten()
+                        .and_then(|snapshot| snapshot.git_status.as_ref())
+                        .and_then(|status| status.review_base.clone());
+                    (project_id, base)
+                })
+        };
+        let Some((project_id, base)) = target else {
+            return;
+        };
+
+        let closed = self.overlay_manager.update(cx, |overlays, cx| {
+            overlays.close_diff(&project_id, base.is_some(), cx)
+        });
+        if closed {
+            return;
+        }
+        let mode = base.map(|base| crate::git::DiffMode::BranchCompare {
+            base,
+            head: "HEAD".to_string(),
+        });
+        self.request_broker.update(cx, |broker, cx| {
+            broker.push_overlay_request(
+                OverlayRequest::Project(ProjectOverlay {
+                    project_id,
+                    kind: ProjectOverlayKind::DiffViewer {
+                        file: None,
+                        mode,
+                        commit_message: None,
+                        commits: None,
+                        commit_index: None,
+                    },
+                }),
+                cx,
+            );
+        });
+    }
+
     pub(super) fn focused_terminal_id(&self, cx: &Context<Self>) -> Option<(String, String)> {
         let state = self.focus_manager.read(cx).focused_terminal_state()?;
         let ws = self.workspace.read(cx);
@@ -708,25 +772,80 @@ impl WindowView {
         let terminal_id = match target {
             Some(id) => id,
             None => {
-                let Some((_project_id, id)) = self.focused_terminal_id(cx) else {
-                    okena_workspace::toast::ToastManager::warning(
-                        "No active terminal to send selection to",
-                        cx,
-                    );
+                let focused = self.focused_terminal_id(cx).map(|(_project_id, id)| id);
+                let review = payload.review.as_ref();
+                let Some(id) =
+                    focused.or_else(|| self.only_terminal_of(&review?.project, cx))
+                else {
+                    let hint = if review.is_some() {
+                        "Click the terminal that should get your comments, then send them again"
+                    } else {
+                        "No active terminal to send selection to"
+                    };
+                    okena_workspace::toast::ToastManager::warning(hint, cx);
                     return;
                 };
                 id
             }
         };
-        let terminals = self.terminals.lock();
-        if let Some(terminal) = terminals.get(&terminal_id) {
-            let cwd = terminal.current_cwd();
-            let cwd_path = std::path::Path::new(&cwd);
-            let text = payload.format(Some(cwd_path));
-            if !text.is_empty() {
-                terminal.send_paste_force_bracketed(&text);
-            }
+        let is_sent = {
+            let terminals = self.terminals.lock();
+            terminals.get(&terminal_id).is_some_and(|terminal| {
+                let cwd = terminal.current_cwd();
+                let text = payload.format(Some(std::path::Path::new(&cwd)));
+                if !text.is_empty() {
+                    terminal.send_paste_force_bracketed(&text);
+                }
+                !text.is_empty()
+            })
+        };
+        if let Some(receipt) = payload.review {
+            self.finish_review(receipt, is_sent, cx);
         }
+    }
+
+    /// The terminal of a project (by its id on the daemon) that has just one.
+    fn only_terminal_of(&self, project_id: &str, cx: &Context<Self>) -> Option<String> {
+        let is_same = |id: &str| {
+            id.strip_suffix(project_id)
+                .is_some_and(|host| host.is_empty() || host.ends_with(':'))
+        };
+        let ws = self.workspace.read(cx);
+        let project = ws.data().projects.iter().find(|p| is_same(&p.id))?;
+        match project.layout.as_ref()?.collect_terminal_ids().as_slice() {
+            [id] => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Drop review comments once they are in a terminal, and show it.
+    fn finish_review(
+        &self,
+        receipt: okena_core::send_payload::ReviewReceipt,
+        is_sent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use okena_workspace::toast::ToastManager;
+        if !is_sent {
+            ToastManager::error(
+                "Could not reach the terminal. Your comments are still in the diff.",
+                cx,
+            );
+            return;
+        }
+        let count = receipt.comments.len();
+        okena_views_git::review_store::ReviewStore::global(cx).update(cx, |review, cx| {
+            review.remove_comments(&receipt.project, &receipt.comments, cx);
+        });
+        self.overlay_manager
+            .update(cx, |overlays, cx| overlays.close_project_inspector(cx));
+        ToastManager::success(
+            format!(
+                "Pasted {count} {}. Press Enter in the terminal to send.",
+                if count == 1 { "comment" } else { "comments" }
+            ),
+            cx,
+        );
     }
 
     /// Build a daemon filesystem provider rooted at the project's path.

@@ -135,13 +135,12 @@ impl DiffViewer {
         F: FnOnce(&dyn super::provider::GitProvider) -> Result<(), String> + Send + 'static,
     {
         let provider = self.provider.clone();
-        let mode = self.diff_mode.clone();
         cx.spawn(async move |this, cx| {
             let result = smol::unblock(move || op(&*provider)).await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
                     ToastManager::success(success_msg, cx);
-                    this.load_diff_async(mode, None, cx);
+                    this.refresh_now(cx);
                 }
                 Err(e) => {
                     ToastManager::error(format!("Git operation failed: {}", e), cx);

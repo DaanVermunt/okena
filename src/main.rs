@@ -580,6 +580,12 @@ fn main() {
             okena_app::theme::theme(cx)
         }));
 
+        // Viewed marks and unsent comments of the diff viewer.
+        okena_views_git::review_store::init(
+            okena_workspace::persistence::config_dir().join("diff-review.json"),
+            cx,
+        );
+
         // Register extension settings store (bridge for extensions and view crates to read/write settings).
         // Known namespaces map to individual AppSettings fields.
         // Unknown namespaces fall back to the generic extension_settings map.

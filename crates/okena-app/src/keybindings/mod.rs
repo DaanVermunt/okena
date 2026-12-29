@@ -388,6 +388,9 @@ fn bindings_for_platform(
     let mut bindings = Vec::new();
     // As deep as the view's text box, whose own shortcuts would win otherwise.
     let in_hosted_pane = format!("{} > Input", okena_ui::shortcuts::HOSTED_PANE_CONTEXT);
+    // A text field in the diff is deeper than the diff itself, where a key
+    // bound everywhere would win from the diff's own.
+    let in_diff_field = format!("{} > SimpleInput", okena_views_git::DIFF_VIEWER_KEY_CONTEXT);
     for (action, entries) in &config.bindings {
         for entry in entries {
             if !entry.enabled || !entry.is_supported_on(platform) {
@@ -404,9 +407,27 @@ fn bindings_for_platform(
             {
                 bindings.push(binding);
             }
+            if works_in_diff_field(action, entry.context.as_deref())
+                && let Some(binding) =
+                    create_keybinding(action, &entry.keystroke, Some(&in_diff_field), cx)
+            {
+                bindings.push(binding);
+            }
         }
     }
+    // Of two bindings that fit equally well the last one wins, so a key bound
+    // for one place has to come after the same key bound everywhere.
+    bindings.sort_by_key(|binding| binding.predicate().is_some());
     bindings
+}
+
+/// Whether a shortcut of the diff also holds in its text fields: the ones that
+/// are not a plain letter there.
+fn works_in_diff_field(action: &str, context: Option<&str>) -> bool {
+    context == Some(okena_views_git::DIFF_VIEWER_KEY_CONTEXT)
+        && okena_views_git::diff_viewer::DIFF_ACTIONS
+            .iter()
+            .any(|candidate| candidate.id == action)
 }
 
 /// Whether a shortcut for panes also holds where a pane shows a view in place
@@ -584,8 +605,13 @@ pub(crate) fn action_for_name(action: &str) -> Option<Box<dyn Action>> {
         "ShowHookLog" => Some(Box::new(ShowHookLog)),
         "RestartDaemon" => Some(Box::new(RestartDaemon)),
         _ => {
-            log::warn!("Unknown action in keybinding config: {}", action);
-            None
+            let diff_action = okena_views_git::diff_viewer::DIFF_ACTIONS
+                .iter()
+                .find(|candidate| candidate.id == action);
+            if diff_action.is_none() {
+                log::warn!("Unknown action in keybinding config: {}", action);
+            }
+            diff_action.map(|action| (action.factory)())
         }
     }
 }
@@ -709,6 +735,33 @@ mod escape_binding_tests {
                 assert!(bindings_for_platform(&config, ShortcutPlatform::Windows, cx).is_empty());
             });
         }
+    }
+
+    /// The project search has the same default key, bound everywhere.
+    #[gpui::test]
+    fn a_key_of_the_diff_wins_from_the_same_key_bound_everywhere(cx: &mut gpui::TestAppContext) {
+        let context = |name: &str| gpui::KeyContext::parse(name).unwrap();
+        let key = [gpui::Keystroke::parse("cmd-shift-f").unwrap()];
+        cx.update(|cx| {
+            // The order of the config changes with every instance of its map.
+            for _ in 0..20 {
+                let config = KeybindingConfig::defaults();
+                let keymap =
+                    gpui::Keymap::new(bindings_for_platform(&config, ShortcutPlatform::Mac, cx));
+                let action_in = |contexts: &[gpui::KeyContext]| {
+                    keymap.bindings_for_input(&key, contexts).0[0]
+                        .action()
+                        .boxed_clone()
+                };
+                for contexts in [
+                    vec![context("DiffViewer")],
+                    vec![context("DiffViewer"), context("SimpleInput")],
+                ] {
+                    assert!(action_in(&contexts).partial_eq(&okena_views_git::DiffSearchAll));
+                }
+                assert!(action_in(&[context("TerminalPane")]).partial_eq(&super::ShowContentSearch));
+            }
+        });
     }
 
     #[gpui::test]

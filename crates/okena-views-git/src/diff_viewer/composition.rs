@@ -39,8 +39,8 @@ pub(crate) struct CompositionState {
 }
 
 impl CompositionState {
-    /// Replace the composition and reset the filter — a new comparison's roles
-    /// are not the old one's.
+    /// Replace the composition. The filter stays: `clear` reset it if this is
+    /// another comparison, and a refresh of the same one must not.
     pub(super) fn set(&mut self, composition: ChangeComposition) {
         self.roles = composition
             .files
@@ -50,7 +50,6 @@ impl CompositionState {
         self.data = Some(composition);
         self.loading = false;
         self.error = None;
-        self.filter = RoleFilter::All;
     }
 
     pub(super) fn fail(&mut self, error: String) {

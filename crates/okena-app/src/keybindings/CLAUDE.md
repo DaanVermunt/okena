@@ -30,6 +30,10 @@ Defines all keyboard actions, default bindings, and user-configurable keybinding
 - The recorder also rejects a Git Diff binding (`DiffViewer` context, or a global
   binding of a diff action) whose first stroke is a key Git Diff handles itself;
   `okena_views_git::diff_viewer::is_builtin_diff_key` is the single list.
+- Global bindings are registered before scoped ones (`bindings_for_platform`): GPUI
+  lets the last of two equally deep bindings win, and the config is a hash map.
+- Defaults and descriptions of the keys inside Git Diff come from
+  `okena_views_git::diff_viewer::DIFF_ACTIONS`; add a diff command there only.
 - The binding's context excludes text inputs, so typing in a field never launches a command.
 
 ## Global scope and Windows key policy
