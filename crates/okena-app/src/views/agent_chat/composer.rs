@@ -253,6 +253,18 @@ impl Composer {
         self.ensure(window, cx).update(cx, |input, cx| input.focus(window, cx));
     }
 
+    /// Focus the box with what is typed next going in as text: out of vim's
+    /// other modes, after the caret.
+    pub fn take_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+        if self.commanding(cx) {
+            self.edit(window, cx, |vim, buf| {
+                vim.escape(buf);
+                vim.key(Key::Char('a'), buf);
+            });
+        }
+    }
+
     /// The mode and the command typed so far, when vim is on.
     pub fn vim_status(&self, cx: &App) -> Option<(Mode, String)> {
         vim_on(cx).then(|| (self.vim.mode(), self.vim.partial()))
@@ -788,6 +800,19 @@ mod tests {
         vcx.simulate_keystrokes("d ctrl-c ctrl-c b x");
         assert_eq!(text(&composer, vcx), "one wo");
         assert!(events.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn dictated_words_are_text_in_any_mode(cx: &mut TestAppContext) {
+        let (composer, _, vcx) = open(cx, true);
+        vcx.simulate_input("fix");
+        // Normal mode, a half-typed command, a selection.
+        for keys in ["escape", "escape d", "escape v"] {
+            vcx.simulate_keystrokes(keys);
+            vcx.update(|window, cx| composer.update(cx, |c, cx| c.take_text(window, cx)));
+            vcx.simulate_input(" dd");
+        }
+        assert_eq!(text(&composer, vcx), "fix dd dd dd");
     }
 
     #[gpui::test]
