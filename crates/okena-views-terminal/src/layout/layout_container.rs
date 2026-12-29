@@ -466,8 +466,8 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
     ) -> impl IntoElement {
         use crate::actions::{
             AddTab, CloseTerminal, FocusDown, FocusLeft, FocusNextTerminal, FocusPrevTerminal,
-            FocusRight, FocusUp, FullscreenNextTerminal, FullscreenPrevTerminal, SplitHorizontal,
-            SplitVertical, ToggleFullscreen,
+            FocusRight, FocusUp, FullscreenNextTerminal, FullscreenPrevTerminal, ResetZoom,
+            SplitHorizontal, SplitVertical, ToggleFullscreen, ZoomIn, ZoomOut,
         };
 
         let t = theme(cx);
@@ -676,6 +676,19 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                     );
                 }
             }))
+            // Here, not on the view: the pane can have the keyboard without the page.
+            .when_some(artifact.clone(), |d, view| {
+                let (smaller, reset) = (view.clone(), view.clone());
+                d.on_action(move |_: &ZoomIn, _, cx| {
+                    view.update(cx, |view, cx| view.zoom_by_step(true, cx));
+                })
+                .on_action(move |_: &ZoomOut, _, cx| {
+                    smaller.update(cx, |view, cx| view.zoom_by_step(false, cx));
+                })
+                .on_action(move |_: &ResetZoom, _, cx| {
+                    reset.update(cx, |view, cx| view.reset_zoom(cx));
+                })
+            })
             .child(match artifact {
                 Some(view) => view.into_any_element(),
                 None => super::start_page::render_start_page_content(

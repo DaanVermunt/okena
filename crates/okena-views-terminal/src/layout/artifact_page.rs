@@ -22,6 +22,11 @@ use okena_ui::tokens::ui_text_ms;
 use okena_workspace::state::{WindowId, Workspace};
 use std::collections::HashMap;
 
+/// How large a page can be shown, where 1 is its own size: a browser's steps.
+const ZOOM_STEPS: [f64; 13] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+];
+
 #[derive(Default)]
 struct ArtifactViews(HashMap<(WindowId, String), Entity<ArtifactView>>);
 
@@ -39,6 +44,9 @@ pub struct ArtifactView {
     /// before the old one is released, and the old one must not hide the page.
     shown: Option<EntityId>,
     covered: bool,
+    /// One of [`ZOOM_STEPS`]. Kept here, not in the layout as a terminal's is:
+    /// that one is found back by a terminal id, which a page has not.
+    zoom: f64,
     #[cfg(target_os = "macos")]
     web: Option<Entity<gpui_webview::WebView>>,
     error: Option<String>,
@@ -129,6 +137,7 @@ impl ArtifactView {
                 reachable,
                 shown: None,
                 covered: false,
+                zoom: 1.0,
                 web,
                 error,
             }
@@ -141,6 +150,7 @@ impl ArtifactView {
                 reachable,
                 shown: None,
                 covered: false,
+                zoom: 1.0,
                 error: None,
             }
         }
@@ -181,6 +191,34 @@ impl ArtifactView {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = cx;
+    }
+
+    /// Show the page a step larger, or smaller.
+    pub fn zoom_by_step(&mut self, larger: bool, cx: &mut Context<Self>) {
+        self.set_zoom(next_zoom(self.zoom, larger), cx);
+    }
+
+    /// Show the page at its own size, also when it was pinched larger.
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(1.0, cx);
+        #[cfg(target_os = "macos")]
+        if let Some(web) = &self.web {
+            use wry::WebViewExtMacOS as _;
+            // SAFETY: a plain property setter, on the main thread as all of GPUI is.
+            unsafe { web.read(cx).raw().webview().setMagnification(1.0) };
+        }
+    }
+
+    fn set_zoom(&mut self, zoom: f64, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(web) = &self.web
+            && let Err(error) = web.read(cx).set_zoom(zoom)
+        {
+            log::warn!("Artifact could not zoom: {error}");
+            return;
+        }
+        self.zoom = zoom;
+        cx.notify();
     }
 
     /// Hide the native view while `covered`, or show it again.
@@ -242,6 +280,16 @@ impl ArtifactView {
     }
 }
 
+/// The step after `zoom`, or before it; the outermost one from there on.
+fn next_zoom(zoom: f64, larger: bool) -> f64 {
+    let step = if larger {
+        ZOOM_STEPS.iter().find(|step| **step > zoom)
+    } else {
+        ZOOM_STEPS.iter().rev().find(|step| **step < zoom)
+    };
+    step.copied().unwrap_or(zoom)
+}
+
 #[cfg(target_os = "macos")]
 fn build_web_view(
     url: &str,
@@ -259,7 +307,15 @@ fn build_web_view(
             okena_core::process::open_url(&url);
             wry::NewWindowResponse::Deny
         });
-    gpui_webview::WebView::build(builder, window, cx).map_err(|error| error.to_string())
+    let web =
+        gpui_webview::WebView::build(builder, window, cx).map_err(|error| error.to_string())?;
+    {
+        use wry::WebViewExtMacOS as _;
+        // Pinching on the trackpad zooms in, as in a browser.
+        // SAFETY: a plain property setter, on the main thread as all of GPUI is.
+        unsafe { web.raw().webview().setAllowsMagnification(true) };
+    }
+    Ok(web)
 }
 
 impl Render for ArtifactView {
@@ -298,6 +354,32 @@ impl Render for ArtifactView {
                         url.clone()
                     }),
             )
+            .when(self.message().is_none(), |bar| {
+                bar.child(
+                    icon_button("artifact-zoom-out", "icons/minus.svg", &t)
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom_by_step(false, cx))),
+                )
+                .child(
+                    div()
+                        .id("artifact-zoom-reset")
+                        .flex_shrink_0()
+                        // As wide at 50% as at 100%, so the buttons stay put.
+                        .min_w(px(36.0))
+                        .px(px(2.0))
+                        .rounded(px(3.0))
+                        .text_center()
+                        .text_size(ui_text_ms(cx))
+                        .text_color(rgb(t.text_secondary))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(t.bg_hover)))
+                        .child(format!("{:.0}%", self.zoom * 100.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_zoom(cx))),
+                )
+                .child(
+                    icon_button("artifact-zoom-in", "icons/plus.svg", &t)
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom_by_step(true, cx))),
+                )
+            })
             .child(
                 icon_button("artifact-browser", "icons/external-link.svg", &t)
                     .on_click(move |_, _, _| okena_core::process::open_url(&url)),
@@ -322,5 +404,26 @@ impl Render for ArtifactView {
             None => body,
         };
         v_flex().size_full().child(bar).child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `use super::*`: the gpui glob would shadow `#[test]`.
+    use super::{ZOOM_STEPS, next_zoom};
+
+    #[test]
+    fn zoom_goes_a_step_at_a_time_and_stops_at_the_ends() {
+        let mut zoom = 1.0;
+        zoom = next_zoom(zoom, true);
+        assert_eq!(zoom, 1.1);
+        zoom = next_zoom(next_zoom(zoom, false), false);
+        assert_eq!(zoom, 0.9);
+        for (larger, end) in [(true, 3.0), (false, 0.5)] {
+            for _ in 0..=ZOOM_STEPS.len() {
+                zoom = next_zoom(zoom, larger);
+            }
+            assert_eq!(zoom, end);
+        }
     }
 }

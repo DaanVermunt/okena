@@ -759,8 +759,8 @@ Set `enabled` to `false` to disable a specific binding without removing it:
 | `FocusIslandSearch` | `Cmd+F` / `Ctrl+F` (outside a terminal) | Put the cursor in the search island on Tasks and the Library, opening it if it is closed |
 | `ToggleOverviewSearch` | `Cmd+Shift+S` / `Ctrl+Shift+S` | Open or close the search island on Tasks and the Library |
 | `ScrollUp` / `ScrollDown` | `Shift+PgUp` / `Shift+PgDn` | Scroll terminal output |
-| `ZoomIn` / `ZoomOut` | `Cmd+=` / `Cmd+-` | Zoom terminal font |
-| `ResetZoom` | `Cmd+0` (in terminal) | Reset terminal zoom |
+| `ZoomIn` / `ZoomOut` | `Cmd+=` / `Cmd+-` | Zoom terminal font, or the page of an artifact tab |
+| `ResetZoom` | `Cmd+0` (in terminal) | Reset terminal or page zoom |
 | `FocusNextTerminal` | `Cmd+Shift+]` / `Ctrl+Alt+PageDown` | Focus next terminal |
 | `FocusPrevTerminal` | `Cmd+Shift+[` / `Ctrl+Alt+PageUp` | Focus previous terminal |
 | `FocusLeft/Right/Up/Down` | `Cmd+Alt+Arrow` | Directional focus navigation |

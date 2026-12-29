@@ -32,6 +32,11 @@ The page runs in a plain web view, without a sandbox: scripts, network access
 and downloads (to `~/Downloads`) work. A link that asks for a new window opens
 in the browser. The web view does not share the browser's logins.
 
+The page zooms like in a browser, from 50% to 300%: with the terminal's zoom keys
+(`Cmd+=`, `Cmd+-`, `Cmd+0`), the buttons in the tab's bar, or a pinch on the
+trackpad. The zoom belongs to the tab: it survives a reload and moving the tab,
+not closing it or restarting okena.
+
 The web view is a native view above the window's own drawing
 (`okena-views-terminal/src/layout/artifact_page.rs`). Only `deferred` GPUI
 elements are drawn over it, which menus, dropdowns, the raised info panel and
