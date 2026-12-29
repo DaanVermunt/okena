@@ -4,6 +4,7 @@ import {
   agentRole,
   buildAgentsModel,
   resumable,
+  agentActivity,
   sessionActivity,
   sessionAgent,
   sessionRepos,
@@ -97,6 +98,15 @@ describe("sessionActivity", () => {
   test("a running agent shows what the daemon says, and working when it says nothing", () => {
     expect(sessionActivity(session, new Set(["t1"]))).toBe("needs_input");
     expect(sessionActivity({ ...session, agent_activity: {} }, new Set(["t1"]))).toBe("working");
+  });
+
+  test("a loop with a question open needs you, unless the agent is stopped", () => {
+    const loop = { goal: "merged" as const, phase: "ci_and_reviews" as const, question: "nobody is asked to review" };
+    const waiting = { ...session, agent_activity: { t1: "waiting" as const }, agent: { loop } };
+    expect(sessionActivity(waiting, null)).toBe("needs_input");
+    expect(agentActivity(waiting, null)).toBe("waiting");
+    expect(sessionActivity(waiting, new Set())).toBe("stopped");
+    expect(sessionActivity({ ...waiting, agent: { loop: { ...loop, question: undefined } } }, null)).toBe("waiting");
   });
 
   test("a state from a newer daemon reads as unknown", () => {

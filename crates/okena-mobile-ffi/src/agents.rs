@@ -193,6 +193,12 @@ fn session_rows(p: &ApiProject, depth: u32) -> Vec<AgentRow> {
         split.lead.as_deref().and_then(|lead| p.agent_activity.get(lead)).copied(),
     );
     let report = p.agent.as_ref();
+    // What its loop needs a person for: not the agent's question, so it is
+    // said as the status rather than offered an answer.
+    let loop_question = report
+        .and_then(|a| a.looped.as_ref())
+        .and_then(|l| l.question.clone());
+    let activity = activity.with_loop_question(loop_question.is_some());
     let mut rows = vec![AgentRow {
         session_id: p.id.clone(),
         terminal_id: split.lead.clone().or_else(|| {
@@ -211,7 +217,9 @@ fn session_rows(p: &ApiProject, depth: u32) -> Vec<AgentRow> {
         spec: spec_key(p).map(str::to_string),
         activity: activity_name(activity).to_string(),
         tier: tier_name(AgentTier::of(activity)).to_string(),
-        status: report.and_then(|a| a.status.clone()).filter(|s| !s.trim().is_empty()),
+        status: loop_question
+            .or_else(|| report.and_then(|a| a.status.clone()))
+            .filter(|s| !s.trim().is_empty()),
         question: report
             .and_then(|a| a.question.clone())
             .filter(|q| !q.trim().is_empty() && activity == AgentActivity::NeedsInput),

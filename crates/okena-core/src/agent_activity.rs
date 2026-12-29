@@ -95,6 +95,17 @@ impl AgentActivity {
         )
     }
 
+    /// What a list shows for an agent whose loop has a question open
+    /// (`AgentLoop::question`): it needs you, though the agent itself only
+    /// waits. A stopped agent stays stopped, since that is what can be acted on.
+    pub const fn with_loop_question(self, open: bool) -> Self {
+        match self {
+            AgentActivity::Stopped => self,
+            _ if open && !self.wants_attention() => AgentActivity::NeedsInput,
+            _ => self,
+        }
+    }
+
     /// Whether the agent is sitting at its prompt, for whatever reason. What a
     /// pane's idle border stands for.
     pub const fn is_idle(self) -> bool {

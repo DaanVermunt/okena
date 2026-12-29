@@ -12,7 +12,12 @@
 //!   **free** — the label and the claim comment are taken off, so the ticket
 //!   can be picked up again. (A project run writes `failed` there instead.)
 //! - otherwise the claim holds.
+//!
+//! A session that is looped is not done when its agent says so, but when the
+//! loop has reached its goal: until then (and after the loop gave up) an open
+//! session holds its claim, whatever the agent reported ([`Carried`]).
 
+use okena_core::agent_loop::{AgentLoop, LoopPhase};
 use serde::{Deserialize, Serialize};
 
 /// A claim this machine holds for a start that is not a project run's.
@@ -60,6 +65,31 @@ pub enum SessionLook {
     Open,
 }
 
+/// How far the session's loop has carried its PR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carried {
+    /// No loop, or one stopped by hand: the agent's word counts.
+    No,
+    Running,
+    /// The goal was reached.
+    Reached,
+    /// It gave up; a person has to look.
+    GaveUp,
+}
+
+impl Carried {
+    pub fn of(looped: Option<&AgentLoop>) -> Self {
+        match looped.map(|l| l.phase) {
+            None | Some(LoopPhase::Cancelled) => Carried::No,
+            Some(LoopPhase::Done | LoopPhase::Merged) => Carried::Reached,
+            Some(LoopPhase::Failed) => Carried::GaveUp,
+            Some(LoopPhase::Implementing | LoopPhase::PrOpen | LoopPhase::CiAndReviews) => {
+                Carried::Running
+            }
+        }
+    }
+}
+
 /// How a claim stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
@@ -68,11 +98,19 @@ pub enum End {
     Free { reason: String },
 }
 
-/// The claim's end, from its session and its branch's PR (`state` as
-/// GitHub writes it: `OPEN`, `MERGED`, `CLOSED`).
-pub fn end(session: SessionLook, pr: Option<(&str, &str)>) -> End {
+/// The claim's end, from its session, the loop on it and its branch's PR
+/// (`state` as GitHub writes it: `OPEN`, `MERGED`, `CLOSED`).
+pub fn end(session: SessionLook, carried: Carried, pr: Option<(&str, &str)>) -> End {
     let url = pr.map(|(_, u)| u.to_string());
     let state = pr.map(|(s, _)| s);
+    let open = !matches!(session, SessionLook::Closed | SessionLook::Missing);
+    match (carried, state) {
+        (_, Some("MERGED")) => {}
+        (Carried::Running, _) if open => return End::Hold,
+        (Carried::GaveUp, None | Some("OPEN")) if open => return End::Hold,
+        (Carried::Reached, Some("OPEN")) => return End::Done { pr_url: url },
+        _ => {}
+    }
     match (session, state) {
         (_, Some("MERGED")) => End::Done { pr_url: url },
         (SessionLook::Done | SessionLook::Closed | SessionLook::Missing, Some("CLOSED")) => {
@@ -99,6 +137,70 @@ mod tests {
     use super::*;
 
     const PR: &str = "https://github.com/acme/app/pull/7";
+
+    fn end(session: SessionLook, pr: Option<(&str, &str)>) -> End {
+        super::end(session, Carried::No, pr)
+    }
+
+    #[test]
+    fn a_running_loop_holds_the_ticket_whatever_the_agent_reports() {
+        for s in [SessionLook::Open, SessionLook::Review, SessionLook::Done] {
+            for pr in [None, Some(("OPEN", PR)), Some(("CLOSED", PR))] {
+                assert_eq!(
+                    super::end(s, Carried::Running, pr),
+                    End::Hold,
+                    "{s:?} {pr:?}"
+                );
+            }
+            assert!(matches!(
+                super::end(s, Carried::Running, Some(("MERGED", PR))),
+                End::Done { .. }
+            ));
+        }
+        // Nothing carries a closed session's PR on: as without a loop.
+        assert!(matches!(
+            super::end(SessionLook::Closed, Carried::Running, Some(("OPEN", PR))),
+            End::Done { .. }
+        ));
+        assert!(matches!(
+            super::end(SessionLook::Missing, Carried::Running, None),
+            End::Free { .. }
+        ));
+    }
+
+    #[test]
+    fn a_loop_that_reached_its_goal_ends_the_claim_and_one_that_gave_up_does_not() {
+        for s in [SessionLook::Open, SessionLook::Review, SessionLook::Done] {
+            assert!(matches!(
+                super::end(s, Carried::Reached, Some(("OPEN", PR))),
+                End::Done { .. }
+            ));
+            assert_eq!(
+                super::end(s, Carried::GaveUp, Some(("OPEN", PR))),
+                End::Hold
+            );
+        }
+        assert!(matches!(
+            super::end(SessionLook::Done, Carried::GaveUp, Some(("CLOSED", PR))),
+            End::Free { .. }
+        ));
+    }
+
+    #[test]
+    fn a_loop_counts_by_its_phase() {
+        let of = |phase| {
+            Carried::of(Some(&AgentLoop {
+                phase,
+                ..AgentLoop::default()
+            }))
+        };
+        assert_eq!(Carried::of(None), Carried::No);
+        assert_eq!(of(LoopPhase::Implementing), Carried::Running);
+        assert_eq!(of(LoopPhase::CiAndReviews), Carried::Running);
+        assert_eq!(of(LoopPhase::Done), Carried::Reached);
+        assert_eq!(of(LoopPhase::Failed), Carried::GaveUp);
+        assert_eq!(of(LoopPhase::Cancelled), Carried::No);
+    }
 
     #[test]
     fn a_merged_pr_is_done_whatever_the_session() {

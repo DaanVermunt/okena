@@ -18,6 +18,11 @@
 //!   (`max_nudges`) counts nudges only, and running out ends the loop failed.
 //! - `reviewed` ends when the PR is approved, CI is green and no thread is
 //!   open. `merged` ends only when GitHub says MERGED.
+//! - A PR GitHub threw out of its merge queue goes to the agent, with what
+//!   failed there. An agent that leaves the branch as it was has said it is
+//!   not its fault, and the PR is queued again.
+//! - What only a person can settle is a [`Question`]: it stays on the loop
+//!   until the PR shows it was answered.
 //!
 //! See `docs/reference/automations.md#loops`.
 
@@ -31,6 +36,18 @@ use crate::config::LoopsConfig;
 
 /// Finished loops kept for status, newest last.
 pub const FINISHED_KEPT: usize = 30;
+
+/// Times a PR may be thrown out of the merge queue on one head commit before
+/// a person is asked instead of queueing it again.
+pub const MAX_QUEUE_EVICTIONS: u32 = 3;
+
+/// How long the agent sits idle after hearing of an eviction, its branch
+/// unchanged, before the PR is queued again.
+const REQUEUE_AFTER_SECS: i64 = 3 * 60;
+
+/// How long a PR ready for review may have nobody asked before you are told:
+/// the agent, CODEOWNERS or a person may still ask someone.
+const UNASKED_SECS: i64 = 5 * 60;
 
 /// What the supervisor remembers of one looped session.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -83,6 +100,66 @@ pub struct LoopState {
     /// Who the loop waits on: `agent`, `ci`, `reviewer` or `merge`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<String>,
+    /// Since when the PR has been ready for review with nobody asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unasked_since: Option<i64>,
+    /// The PR in GitHub's merge queue, as this loop has followed it.
+    pub queue: QueueWatch,
+    /// What only a person can settle, until it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<Question>,
+}
+
+/// What a loop remembers of its PR's merge queue.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueWatch {
+    /// The head commit this is about: a push starts over.
+    pub head: String,
+    /// The last removal looked at (its time), so each is acted on once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
+    /// Evictions on `head`.
+    pub evictions: u32,
+    /// Thrown out, and not back in yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out: Option<QueuedOut>,
+}
+
+/// An eviction the agent has to look at.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedOut {
+    /// Why, in words.
+    pub why: String,
+    /// When the agent was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_at: Option<i64>,
+}
+
+/// Something only a person can settle. Unlike a notification it is kept, and
+/// shown on the session, until the PR says it was settled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub kind: QuestionKind,
+    pub text: String,
+    /// Unix seconds.
+    pub asked_at: i64,
+}
+
+/// What a question is about, which decides what answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionKind {
+    /// The reviewer has not reviewed: their review, or new work on the PR.
+    Review,
+    /// Nobody was asked to review: someone being asked.
+    NobodyAsked,
+    /// The PR stays out of the merge queue: back in it, or a push.
+    Queue,
+    /// The loop ended on its budget: the PR merged or closed.
+    Budget,
+    /// The loop ended on a closed PR: it merged or reopened.
+    Closed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +230,7 @@ impl LoopState {
             detail: Some(self.detail.clone()).filter(|d| !d.is_empty()),
             pr_url: self.pr.as_ref().map(|p| p.url.clone()),
             reviewer: self.reviewer.clone(),
+            question: self.question.as_ref().map(|q| q.text.clone()),
         }
     }
 }
@@ -183,6 +261,53 @@ pub struct PrFacts {
     pub auto_merge: bool,
     /// Logins whose review is requested and not yet given.
     pub requested_reviewers: Vec<String>,
+    /// A team's review is requested: someone is asked, though nobody by name.
+    pub team_requested: bool,
+    /// When the head commit was made, as GitHub writes times (UTC).
+    pub committed_at: String,
+    /// Sitting in GitHub's merge queue.
+    pub in_queue: bool,
+    /// The last thing its merge queue did, when that was taking it out
+    /// without merging it.
+    pub eviction: Option<Eviction>,
+}
+
+/// A PR taken out of the merge queue without being merged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Eviction {
+    /// When, as GitHub writes times (UTC): also what identifies it.
+    pub at: String,
+    /// GitHub's word for why: `failed_checks`, `merge_conflict`, …
+    pub reason: String,
+    /// The person who took it out; `None` when the queue did.
+    pub by: Option<String>,
+    /// The checks that failed on the queue's own merge commit, sorted.
+    pub failing: Vec<String>,
+    /// Actions run ids behind them, for their logs.
+    pub failing_runs: Vec<u64>,
+}
+
+impl Eviction {
+    fn why(&self, base: &str) -> String {
+        match self.reason.as_str() {
+            "failed_checks" => "its checks failed there".into(),
+            "merge_conflict" => {
+                format!("it conflicts with `{base}` or with a pull request ahead of it")
+            }
+            "" => "GitHub does not say why".into(),
+            other => other.replace('_', " "),
+        }
+    }
+
+    /// [`Self::why`], with the failing checks named.
+    fn why_named(&self, base: &str) -> String {
+        let why = self.why(base);
+        if self.failing.is_empty() {
+            why
+        } else {
+            format!("{why} ({})", self.failing.join(", "))
+        }
+    }
 }
 
 /// The agent, as the daemon sees it this minute.
@@ -195,6 +320,8 @@ pub struct AgentFacts {
     /// It reported `done` or `ready_for_review`: the report's `reported_at`
     /// (0 when unstamped).
     pub claimed_done: Option<u64>,
+    /// It is waiting for an answer from you.
+    pub asking: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,14 +340,16 @@ pub enum NudgeKind {
     Review,
     Conflict,
     Behind,
+    /// Thrown out of the merge queue.
+    Queue,
     NotDone,
     Stalled,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoopAction {
-    /// Wake the agent with this flow. For `CiFailed` the daemon fills `log`
-    /// from `runs` before rendering.
+    /// Wake the agent with this flow. For `CiFailed` and `Queue` the daemon
+    /// fills `log` from `runs` before rendering.
     Nudge {
         kind: NudgeKind,
         vars: BTreeMap<&'static str, String>,
@@ -281,6 +410,7 @@ pub fn decide(
     }
 
     let Some(pr) = &observed.pr else {
+        state.question = None;
         state.phase = LoopPhase::Implementing;
         state.waiting_on = Some("agent".into());
         let missing = vec![
@@ -305,10 +435,11 @@ pub fn decide(
         }
         PrState::Closed => {
             state.auto_merge_armed = false;
-            out.push(LoopAction::Escalate(format!(
+            let text = format!(
                 "PR #{} ({}) was closed without merging; its loop has stopped.",
                 pr.number, pr.url
-            )));
+            );
+            ask(state, QuestionKind::Closed, text, now, &mut out);
             finish(
                 state,
                 LoopPhase::Failed,
@@ -355,8 +486,15 @@ pub fn decide(
         return out;
     }
 
+    follow_queue(state, pr, now, &mut out);
+
     // What the agent has to do, and what everyone else does.
     let mut for_agent = Vec::new();
+    // Once told it is with the agent, whose answer may be to leave the
+    // branch alone: that is not work left undone.
+    if let Some(QueuedOut { why, told_at: None }) = &state.queue.out {
+        for_agent.push(format!("it was taken out of the merge queue: {why}"));
+    }
     if draft {
         for_agent.push("the PR is still a draft".to_string());
     }
@@ -388,8 +526,9 @@ pub fn decide(
     if state.goal == LoopGoal::Merged && waiting.is_empty() && for_agent.is_empty() {
         waiting.push("GitHub has not merged it yet".to_string());
     }
+    settle_question(state, pr, for_agent.is_empty());
     state.waiting_on = Some(
-        if !for_agent.is_empty() {
+        if !for_agent.is_empty() || state.queue.out.is_some() {
             "agent"
         } else if ci_running || pr.ci == Some(CiStatus::Pending) {
             "ci"
@@ -402,14 +541,19 @@ pub fn decide(
     );
 
     // Supervisor chores, which never spend the budget.
+    let requeue = for_agent.is_empty() && agent_left_it(state, &observed.agent, now);
     if state.goal == LoopGoal::Merged
         && !draft
         && !pr.auto_merge
-        && state.armed_sha.as_deref() != Some(pr.head_sha.as_str())
+        && !pr.in_queue
+        && (requeue
+            || state.queue.out.is_none()
+                && state.armed_sha.as_deref() != Some(pr.head_sha.as_str()))
     {
         out.push(LoopAction::ArmAutoMerge);
         state.auto_merge_armed = true;
         state.armed_sha = Some(pr.head_sha.clone());
+        state.queue.out = None;
     }
     if !pr.approved && !draft {
         // Ready for the reviewer to look again: green, nothing open, and a
@@ -456,6 +600,164 @@ pub fn decide(
     out
 }
 
+/// Tell a person, and keep it on the loop until it is settled.
+fn ask(
+    state: &mut LoopState,
+    kind: QuestionKind,
+    text: String,
+    now: i64,
+    out: &mut Vec<LoopAction>,
+) {
+    out.push(LoopAction::Escalate(text.clone()));
+    state.question = Some(Question {
+        kind,
+        text,
+        asked_at: now,
+    });
+}
+
+/// Drop the question once the PR shows it was settled.
+fn settle_question(state: &mut LoopState, pr: &PrFacts, nothing_for_agent: bool) {
+    let Some(q) = &state.question else {
+        return;
+    };
+    let review_moved = pr.approved || !nothing_for_agent || !ci_ready(pr);
+    let settled = match q.kind {
+        QuestionKind::Review => review_moved,
+        QuestionKind::NobodyAsked => {
+            review_moved || pr.team_requested || !pr.requested_reviewers.is_empty()
+        }
+        // `follow_queue` drops it: back in the queue, or a push.
+        QuestionKind::Queue => false,
+        QuestionKind::Budget | QuestionKind::Closed => true,
+    };
+    if settled {
+        state.question = None;
+        // Waiting on the same reviewer again after this is asked anew.
+        state.escalated = false;
+        state.unasked_since = None;
+    }
+}
+
+/// Whether an ended loop's question is settled, by its PR's state now.
+/// `None`: the PR is gone.
+pub fn settle_ended(state: &mut LoopState, session_gone: bool, pr: Option<PrState>) {
+    let Some(q) = &state.question else {
+        return;
+    };
+    let settled = session_gone
+        || match (q.kind, pr) {
+            (_, None | Some(PrState::Merged)) => true,
+            (QuestionKind::Closed, Some(s)) => s != PrState::Closed,
+            (_, Some(s)) => s == PrState::Closed,
+        };
+    if settled {
+        state.question = None;
+    }
+}
+
+fn ci_ready(pr: &PrFacts) -> bool {
+    matches!(pr.ci, None | Some(CiStatus::Success)) && pr.pending == 0
+}
+
+/// Follow the PR through GitHub's merge queue. A new eviction is put to the
+/// agent ([`QueueWatch::out`]), or to a person when someone took the PR out
+/// by hand or it keeps being thrown out on one head commit.
+fn follow_queue(state: &mut LoopState, pr: &PrFacts, now: i64, out: &mut Vec<LoopAction>) {
+    if state.goal != LoopGoal::Merged {
+        // Nobody queued it for this loop; one raised to `merged` looks afresh.
+        state.queue = QueueWatch::default();
+        return;
+    }
+    let pushed = !state.queue.head.is_empty() && state.queue.head != pr.head_sha;
+    if state.queue.head != pr.head_sha {
+        state.queue.head.clone_from(&pr.head_sha);
+        state.queue.evictions = 0;
+        state.queue.out = None;
+    }
+    let back_in = pr.in_queue || pr.auto_merge;
+    if back_in {
+        state.queue.out = None;
+    }
+    if (back_in || pushed)
+        && state
+            .question
+            .as_ref()
+            .is_some_and(|q| q.kind == QuestionKind::Queue)
+    {
+        state.question = None;
+    }
+
+    let Some(e) = &pr.eviction else {
+        return;
+    };
+    if state.queue.seen.as_ref() == Some(&e.at) {
+        return;
+    }
+    state.queue.seen = Some(e.at.clone());
+    // Old news: back in already, or about a commit since replaced. (A push
+    // takes a queued PR out by itself, in the pusher's name.)
+    if back_in || pushed || e.at <= pr.committed_at {
+        return;
+    }
+    if let Some(who) = &e.by {
+        // Before this loop queued it, a loop set since says to go on.
+        if state.armed_sha.is_some() {
+            let text = format!(
+                "@{who} took PR #{} ({}) out of the merge queue. Queue it again on GitHub to go on, or stop its loop.",
+                pr.number, pr.url
+            );
+            ask(state, QuestionKind::Queue, text, now, out);
+        }
+        return;
+    }
+    state.queue.evictions += 1;
+    let why = e.why_named(&pr.base);
+    if state.queue.evictions >= MAX_QUEUE_EVICTIONS {
+        let text = format!(
+            "PR #{} ({}) was thrown out of the merge queue {} times on the same commit: {why}. Queue it again on GitHub to go on, or stop its loop.",
+            pr.number, pr.url, state.queue.evictions
+        );
+        ask(state, QuestionKind::Queue, text, now, out);
+        return;
+    }
+    state.queue.out = Some(QueuedOut { why, told_at: None });
+}
+
+/// GitHub refused auto-merge ([`LoopAction::ArmAutoMerge`] failed). On a PR
+/// the queue threw out nothing else would put it back, so that is for a
+/// person; otherwise it can still be merged by hand once reviewed.
+pub fn arming_failed(state: &mut LoopState, error: &str, now: i64) -> Vec<LoopAction> {
+    let mut out = Vec::new();
+    state.auto_merge_armed = false;
+    state.detail = format!("could not arm auto-merge: {error}");
+    if state.queue.evictions > 0
+        && let Some(pr) = &state.pr
+    {
+        let text = format!(
+            "PR #{} ({}) was thrown out of the merge queue and could not be put back: {error}. Queue it again on GitHub to go on, or stop its loop.",
+            pr.number, pr.url
+        );
+        ask(state, QuestionKind::Queue, text, now, &mut out);
+    }
+    out
+}
+
+/// The agent heard of the eviction, stopped, and left the branch as it was:
+/// not its change's fault, by its own account.
+fn agent_left_it(state: &LoopState, agent: &AgentFacts, now: i64) -> bool {
+    state
+        .queue
+        .out
+        .as_ref()
+        .is_some_and(|o| o.told_at.is_some())
+        && agent.idle
+        && !agent.asking
+        && state
+            .idle_since
+            .is_some_and(|since| now - since >= REQUEUE_AFTER_SECS)
+}
+
 /// Ask a reviewer once CI allows, remind, then tell a person. A reviewer
 /// who has left the request list without approving (they reviewed, or a
 /// push dismissed their approval) is asked again once the PR is
@@ -482,11 +784,11 @@ fn reviewer_ladder(
                 state.asked_sha = Some(pr.head_sha.clone());
                 return;
             }
-            let ci_ready = matches!(pr.ci, None | Some(CiStatus::Success)) && pr.pending == 0;
-            if merge.wait_for_ci_before_review && !ci_ready {
+            if merge.wait_for_ci_before_review && !ci_ready(pr) {
                 return;
             }
             let Some(login) = next_in_rotation(&merge.reviewers, &pr.author, *rotation) else {
+                nobody_to_ask(state, pr, nothing_for_agent, now, out);
                 return;
             };
             *rotation = rotation.wrapping_add(1);
@@ -509,15 +811,13 @@ fn reviewer_ladder(
             state.review_requested_at = Some(now);
             state.reminded = false;
             state.escalated = false;
+            state.question = None;
             state.detail = format!("review asked again from @{login}");
         }
         (Some(login), Some(at)) => {
             // Only while the PR is truly waiting on them: a red PR or open
             // threads are the agent's to fix first.
-            let waiting_on_them = nothing_for_agent
-                && matches!(pr.ci, None | Some(CiStatus::Success))
-                && pr.pending == 0;
-            if !waiting_on_them {
+            if !(nothing_for_agent && ci_ready(pr)) {
                 return;
             }
             let minutes = (now - at) / 60;
@@ -527,15 +827,42 @@ fn reviewer_ladder(
             }
             if !state.escalated && minutes >= merge.escalate_minutes as i64 {
                 state.escalated = true;
-                out.push(LoopAction::Escalate(format!(
+                let text = format!(
                     "PR #{} ({}) has waited {} for a review from @{login}. CI is green and nothing is left for the agent.",
                     pr.number,
                     pr.url,
                     duration(minutes)
-                )));
+                );
+                ask(state, QuestionKind::Review, text, now, out);
             }
         }
         (Some(_), None) => state.review_requested_at = Some(now),
+    }
+}
+
+/// The PR is ready for a review and the loop has nobody to ask for one: a
+/// person has to pick someone, or it waits forever.
+fn nobody_to_ask(
+    state: &mut LoopState,
+    pr: &PrFacts,
+    nothing_for_agent: bool,
+    now: i64,
+    out: &mut Vec<LoopAction>,
+) {
+    // A repository that requires no review merges without one.
+    let needed = state.goal == LoopGoal::Reviewed
+        || pr.review_decision == Some(ReviewDecision::ReviewRequired);
+    if !needed || pr.team_requested || !nothing_for_agent || !ci_ready(pr) {
+        state.unasked_since = None;
+        return;
+    }
+    let since = *state.unasked_since.get_or_insert(now);
+    if state.question.is_none() && now - since >= UNASKED_SECS {
+        let text = format!(
+            "PR #{} ({}) is ready for review, but nobody is asked: no reviewers are set for loops on this machine. Ask someone, and the loop follows them.",
+            pr.number, pr.url
+        );
+        ask(state, QuestionKind::NobodyAsked, text, now, out);
     }
 }
 
@@ -564,6 +891,7 @@ pub fn adopt_reviewer(state: &mut LoopState, login: &str, now: i64) -> Vec<LoopA
     state.review_requested_at = Some(now);
     state.reminded = false;
     state.escalated = false;
+    state.question = None;
     state.detail = format!("review requested from @{login}");
     out
 }
@@ -596,8 +924,32 @@ fn nudge_agent(
             && state.nudged.conflict.as_deref() != Some(&head)
         {
             state.nudged.conflict = Some(head.clone());
+            // Also what the queue would have said.
+            if let Some(o) = &mut state.queue.out {
+                o.told_at = Some(now);
+            }
             vars.insert("base", pr.base.clone());
             chosen = Some((NudgeKind::Conflict, Vec::new()));
+        } else if let Some(o) = &mut state.queue.out
+            && o.told_at.is_none()
+            && let Some(e) = &pr.eviction
+        {
+            o.told_at = Some(now);
+            vars.insert("base", pr.base.clone());
+            vars.insert("reason", e.why(&pr.base));
+            vars.insert(
+                "checks",
+                if e.failing.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n\nFailing checks in the queue's run:\n{}",
+                        bullets(&e.failing)
+                    )
+                },
+            );
+            vars.insert("log", String::new());
+            chosen = Some((NudgeKind::Queue, e.failing_runs.clone()));
         } else if ci_failed && state.nudged.ci.as_deref() != Some(&ci_key) {
             state.nudged.ci = Some(ci_key);
             vars.insert("checks", bullets(&pr.failing));
@@ -660,12 +1012,13 @@ fn nudge_agent(
         return;
     };
     if state.nudges >= config.max_nudges {
-        out.push(LoopAction::Escalate(format!(
+        let text = format!(
             "The loop on {} spent its {} nudges and stopped: {}",
             vars.get("pr").cloned().unwrap_or_default(),
             config.max_nudges,
             for_agent.join("; ")
-        )));
+        );
+        ask(state, QuestionKind::Budget, text, now, out);
         if state.auto_merge_armed {
             out.push(LoopAction::DisarmAutoMerge);
             state.auto_merge_armed = false;
@@ -714,6 +1067,16 @@ pub fn set_goal(state: &mut LoopState, goal: LoopGoal) -> Vec<LoopAction> {
     if state.goal != goal {
         state.armed_sha = None;
     }
+    // Setting it again is the answer to "queue it again, or stop?".
+    if state
+        .question
+        .as_ref()
+        .is_some_and(|q| q.kind == QuestionKind::Queue)
+    {
+        state.question = None;
+        state.armed_sha = None;
+        state.queue.evictions = 0;
+    }
     state.goal = goal;
     out
 }
@@ -723,6 +1086,10 @@ fn finish(state: &mut LoopState, phase: LoopPhase, why: &str, now: i64, out: &mu
     state.finished_at = Some(now);
     state.detail = why.to_string();
     state.waiting_on = None;
+    // A loop that failed leaves its question; any other end settles it.
+    if phase != LoopPhase::Failed {
+        state.question = None;
+    }
     out.push(LoopAction::Finished(phase));
 }
 
@@ -732,6 +1099,7 @@ pub fn kind_label(kind: NudgeKind) -> &'static str {
         NudgeKind::Review => "review threads",
         NudgeKind::Conflict => "conflicts",
         NudgeKind::Behind => "behind base",
+        NudgeKind::Queue => "out of the merge queue",
         NudgeKind::NotDone => "not done yet",
         NudgeKind::Stalled => "stalled",
     }
@@ -755,16 +1123,18 @@ fn duration(minutes: i64) -> String {
     }
 }
 
-/// Keep running loops and the newest finished ones.
+/// Keep running loops, those with a question open, and the newest finished
+/// ones.
 pub fn prune(loops: &mut Vec<LoopState>) {
-    let finished = loops.iter().filter(|l| l.phase.is_finished()).count();
+    let over = |l: &LoopState| l.phase.is_finished() && l.question.is_none();
+    let finished = loops.iter().filter(|l| over(l)).count();
     let mut drop = finished.saturating_sub(FINISHED_KEPT);
     if drop == 0 {
         return;
     }
     loops.sort_by_key(|l| (l.phase.is_finished(), l.finished_at.unwrap_or(0)));
     loops.retain(|l| {
-        if drop > 0 && l.phase.is_finished() {
+        if drop > 0 && over(l) {
             drop -= 1;
             false
         } else {
@@ -782,9 +1152,21 @@ query LoopPr($owner: String!, $name: String!, $number: Int!) {
       author { login }
       autoMergeRequest { enabledAt }
       latestReviews(first: 30) { nodes { state } }
-      reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
+      reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
+      mergeQueueEntry { state }
+      timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes {
+        __typename
+        ... on RemovedFromMergeQueueEvent {
+          createdAt reason actor { __typename login }
+          beforeCommit { statusCheckRollup { contexts(first: 100) { nodes {
+            __typename
+            ... on CheckRun { name status conclusion detailsUrl }
+            ... on StatusContext { context state }
+          } } } }
+        }
+      } }
       reviewThreads(first: 100) { nodes { isResolved } }
-      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { contexts(first: 100) { nodes {
         __typename
         ... on CheckRun { name status conclusion detailsUrl }
         ... on StatusContext { context state }
@@ -853,16 +1235,88 @@ pub fn parse_pr_facts(answer: &serde_json::Value) -> Option<PrFacts> {
         .filter_map(|r| r.pointer("/requestedReviewer/login")?.as_str())
         .map(str::to_string)
         .collect();
+    let team_requested = nodes("/reviewRequests/nodes")
+        .iter()
+        .any(|r| r.pointer("/requestedReviewer/slug").is_some());
 
-    let contexts = pr
-        .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let Checks {
+        ci,
+        pending,
+        failing,
+        failing_runs,
+    } = read_checks(&nodes(
+        "/commits/nodes/0/commit/statusCheckRollup/contexts/nodes",
+    ));
+    let eviction = nodes("/timelineItems/nodes")
+        .last()
+        .filter(|e| e["__typename"] == "RemovedFromMergeQueueEvent" && e["reason"] != "merged")
+        .map(|e| {
+            let text = |path: &str| {
+                e.pointer(path)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let checks = read_checks(
+                e.pointer("/beforeCommit/statusCheckRollup/contexts/nodes")
+                    .and_then(|v| v.as_array())
+                    .map_or(&[], Vec::as_slice),
+            );
+            Eviction {
+                at: text("/createdAt"),
+                reason: text("/reason"),
+                by: (text("/actor/__typename") == "User").then(|| text("/actor/login")),
+                failing: checks.failing,
+                failing_runs: checks.failing_runs,
+            }
+        });
+
+    Some(PrFacts {
+        number: pr.get("number").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        url: s("url").to_string(),
+        state,
+        head_sha: s("headRefOid").to_string(),
+        base: s("baseRefName").to_string(),
+        author: pr
+            .pointer("/author/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        merge_state,
+        review_decision,
+        approved,
+        unresolved_threads,
+        ci,
+        pending,
+        failing,
+        failing_runs,
+        auto_merge: pr.get("autoMergeRequest").is_some_and(|v| !v.is_null()),
+        requested_reviewers,
+        team_requested,
+        committed_at: pr
+            .pointer("/commits/nodes/0/commit/committedDate")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        in_queue: pr.get("mergeQueueEntry").is_some_and(|v| !v.is_null()),
+        eviction,
+    })
+}
+
+/// A commit's checks, added up.
+struct Checks {
+    ci: Option<CiStatus>,
+    pending: usize,
+    failing: Vec<String>,
+    failing_runs: Vec<u64>,
+}
+
+/// Add up a status rollup's contexts.
+fn read_checks(contexts: &[serde_json::Value]) -> Checks {
     let (mut passed, mut pending) = (0, 0);
     let mut failing = Vec::new();
     let mut failing_runs = Vec::new();
-    for c in &contexts {
+    for c in contexts {
         let get = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or_default();
         match get("__typename") {
             "CheckRun" => {
@@ -902,28 +1356,12 @@ pub fn parse_pr_facts(answer: &serde_json::Value) -> Option<PrFacts> {
         None
     };
 
-    Some(PrFacts {
-        number: pr.get("number").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-        url: s("url").to_string(),
-        state,
-        head_sha: s("headRefOid").to_string(),
-        base: s("baseRefName").to_string(),
-        author: pr
-            .pointer("/author/login")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        merge_state,
-        review_decision,
-        approved,
-        unresolved_threads,
+    Checks {
         ci,
         pending,
         failing,
         failing_runs,
-        auto_merge: pr.get("autoMergeRequest").is_some_and(|v| !v.is_null()),
-        requested_reviewers,
-    })
+    }
 }
 
 /// The run id in an Actions job URL: `…/actions/runs/<id>/job/<id>`.
@@ -962,6 +1400,10 @@ mod tests {
             failing_runs: vec![],
             auto_merge: false,
             requested_reviewers: vec![],
+            team_requested: false,
+            committed_at: "2026-12-01T10:00:00Z".into(),
+            in_queue: false,
+            eviction: None,
         }
     }
 
@@ -1472,6 +1914,360 @@ mod tests {
         assert_eq!(loops.len(), FINISHED_KEPT + 1);
         assert!(loops.iter().any(|l| l.session == "live"));
         assert!(!loops.iter().any(|l| l.session == "0"));
+    }
+
+    /// A PR the queue is ready for: approved, green, auto-merge used up.
+    fn queued_pr() -> PrFacts {
+        let mut p = pr();
+        green(&mut p);
+        p.approved = true;
+        p.review_decision = Some(ReviewDecision::Approved);
+        p
+    }
+
+    fn evicted(at: &str) -> Option<Eviction> {
+        Some(Eviction {
+            at: at.into(),
+            reason: "failed_checks".into(),
+            by: None,
+            failing: vec!["pytest (2/8)".into()],
+            failing_runs: vec![51],
+        })
+    }
+
+    /// A merged loop whose PR went into the queue and was thrown out at
+    /// 11:00, one hour after its commit.
+    fn thrown_out() -> (Timeline, PrFacts) {
+        let mut t = Timeline::new(LoopGoal::Merged);
+        let mut p = queued_pr();
+        assert_eq!(t.tick(idle(), Some(&p)), [LoopAction::ArmAutoMerge]);
+        p.in_queue = true;
+        assert!(t.tick(idle(), Some(&p)).is_empty());
+        assert_eq!(t.state.waiting_on.as_deref(), Some("merge"));
+        p.in_queue = false;
+        p.eviction = evicted("2026-12-01T11:00:00Z");
+        (t, p)
+    }
+
+    #[test]
+    fn a_pr_thrown_out_of_the_queue_goes_to_the_agent_with_what_failed() {
+        let (mut t, p) = thrown_out();
+        // A working agent is told once it stops; nothing is queued meanwhile.
+        assert!(t.tick(working(), Some(&p)).is_empty());
+        let a = t.tick(idle(), Some(&p));
+        assert_eq!(nudges(&a), [NudgeKind::Queue]);
+        assert_eq!(
+            a.len(),
+            1,
+            "not queued again before the agent looked: {a:?}"
+        );
+        let LoopAction::Nudge { vars, runs, .. } = &a[0] else {
+            panic!("{a:?}")
+        };
+        assert_eq!(vars["reason"], "its checks failed there");
+        assert!(vars["checks"].contains("- pytest (2/8)"));
+        assert_eq!(vars["base"], "main");
+        assert_eq!(runs, &[51]);
+        assert_eq!(t.state.waiting_on.as_deref(), Some("agent"));
+        assert!(t.state.question.is_none());
+    }
+
+    #[test]
+    fn a_fix_pushed_after_an_eviction_is_queued_again() {
+        let (mut t, mut p) = thrown_out();
+        t.tick(idle(), Some(&p));
+        for _ in 0..10 {
+            assert!(t.tick(working(), Some(&p)).is_empty());
+        }
+        p.head_sha = "b2".into();
+        p.committed_at = "2026-12-01T11:10:00Z".into();
+        assert_eq!(t.tick(working(), Some(&p)), [LoopAction::ArmAutoMerge]);
+        assert!(t.state.queue.out.is_none());
+    }
+
+    #[test]
+    fn an_agent_that_leaves_the_branch_as_it_was_gets_it_queued_again() {
+        let (mut t, p) = thrown_out();
+        t.tick(idle(), Some(&p));
+        assert!(t.tick(working(), Some(&p)).is_empty());
+        // It reports done: its answer, not work left undone.
+        let mut done = idle();
+        done.claimed_done = Some(9);
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            seen.extend(t.tick(done.clone(), Some(&p)));
+        }
+        assert_eq!(seen, [LoopAction::ArmAutoMerge], "once, and no nudge");
+    }
+
+    #[test]
+    fn a_pr_that_cannot_be_put_back_is_put_to_you() {
+        let (mut t, mut p) = thrown_out();
+        t.state.pr = Some(PrRef {
+            number: 7,
+            url: p.url.clone(),
+            ..PrRef::default()
+        });
+        for _ in 0..10 {
+            t.tick(idle(), Some(&p));
+        }
+        let a = arming_failed(&mut t.state, "not allowed", t.now);
+        assert!(matches!(&a[..], [LoopAction::Escalate(s)] if s.contains("not allowed")));
+        for _ in 0..60 {
+            assert!(t.tick(idle(), Some(&p)).is_empty());
+        }
+        assert!(t.state.question.is_some());
+        p.in_queue = true;
+        t.tick(idle(), Some(&p));
+        assert!(t.state.question.is_none());
+        // Never in the queue: it is merged by hand once reviewed.
+        let mut fresh = LoopState::new("s1", LoopGoal::Merged, 0);
+        assert!(arming_failed(&mut fresh, "not allowed", 0).is_empty());
+    }
+
+    #[test]
+    fn a_question_from_the_agent_keeps_the_pr_out_of_the_queue() {
+        let (mut t, p) = thrown_out();
+        t.tick(idle(), Some(&p));
+        let mut asking = idle();
+        asking.asking = true;
+        for _ in 0..30 {
+            assert!(t.tick(asking.clone(), Some(&p)).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_same_commit_thrown_out_again_and_again_is_put_to_you() {
+        let (mut t, mut p) = thrown_out();
+        for round in 1..MAX_QUEUE_EVICTIONS {
+            p.eviction = evicted(&format!("2026-12-01T1{round}:00:00Z"));
+            p.in_queue = false;
+            let mut seen = Vec::new();
+            for _ in 0..6 {
+                seen.extend(t.tick(idle(), Some(&p)));
+            }
+            assert_eq!(nudges(&seen), [NudgeKind::Queue]);
+            assert_eq!(count(&seen, |a| *a == LoopAction::ArmAutoMerge), 1);
+            p.in_queue = true;
+            t.tick(idle(), Some(&p));
+        }
+        p.in_queue = false;
+        p.eviction = evicted("2026-12-01T20:00:00Z");
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            seen.extend(t.tick(idle(), Some(&p)));
+        }
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            matches!(&seen[0], LoopAction::Escalate(s) if s.contains("3 times") && s.contains("pytest (2/8)"))
+        );
+        assert!(t.state.question.is_some());
+        // Setting the goal again is an answer: it is queued once more.
+        let mut again = t.state.clone();
+        set_goal(&mut again, LoopGoal::Merged);
+        assert!(again.question.is_none());
+        t.state = again;
+        assert_eq!(t.tick(idle(), Some(&p)), [LoopAction::ArmAutoMerge]);
+    }
+
+    #[test]
+    fn a_person_who_takes_it_out_is_not_overruled() {
+        let (mut t, mut p) = thrown_out();
+        p.eviction.as_mut().unwrap().by = Some("carol".into());
+        let mut seen = Vec::new();
+        for _ in 0..60 {
+            seen.extend(t.tick(idle(), Some(&p)));
+        }
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(matches!(&seen[0], LoopAction::Escalate(s) if s.contains("@carol")));
+        // Queued again by hand: settled.
+        p.in_queue = true;
+        t.tick(idle(), Some(&p));
+        assert!(t.state.question.is_none());
+    }
+
+    #[test]
+    fn a_push_that_takes_the_pr_out_is_no_eviction() {
+        let (mut t, mut p) = thrown_out();
+        p.head_sha = "b2".into();
+        p.committed_at = "2026-12-01T10:59:00Z".into();
+        p.eviction.as_mut().unwrap().by = Some("agent".into());
+        assert_eq!(t.tick(idle(), Some(&p)), [LoopAction::ArmAutoMerge]);
+        for _ in 0..10 {
+            assert!(t.tick(idle(), Some(&p)).is_empty());
+        }
+        assert!(t.state.question.is_none());
+    }
+
+    #[test]
+    fn an_eviction_before_the_last_commit_is_old_news() {
+        let mut t = Timeline::new(LoopGoal::Merged);
+        let mut p = queued_pr();
+        p.eviction = evicted("2026-12-01T09:00:00Z");
+        assert_eq!(t.tick(idle(), Some(&p)), [LoopAction::ArmAutoMerge]);
+        // One the loop finds still standing is the agent's, before arming.
+        let mut t = Timeline::new(LoopGoal::Merged);
+        p.eviction = evicted("2026-12-01T11:00:00Z");
+        assert_eq!(nudges(&t.tick(idle(), Some(&p))), [NudgeKind::Queue]);
+    }
+
+    #[test]
+    fn a_question_stays_until_the_review_is_in() {
+        let mut t = Timeline::new(LoopGoal::Merged);
+        let mut p = pr();
+        green(&mut p);
+        for _ in 0..(5 * 60) {
+            t.tick(idle(), Some(&p));
+        }
+        let q = t.state.question.clone().expect("asked after four hours");
+        assert_eq!(q.kind, QuestionKind::Review);
+        for _ in 0..(24 * 60) {
+            let a = t.tick(idle(), Some(&p));
+            assert_eq!(count(&a, |a| matches!(a, LoopAction::Escalate(_))), 0);
+        }
+        assert_eq!(t.state.question.as_ref(), Some(&q));
+        assert_eq!(t.state.summary(&t.config).question, Some(q.text));
+        p.approved = true;
+        p.review_decision = Some(ReviewDecision::Approved);
+        t.tick(idle(), Some(&p));
+        assert!(t.state.question.is_none());
+    }
+
+    #[test]
+    fn nobody_to_ask_is_put_to_you_until_someone_is_asked() {
+        let mut t = Timeline::new(LoopGoal::Merged);
+        t.config.merge.reviewers.clear();
+        let mut p = pr();
+        green(&mut p);
+        t.tick(idle(), Some(&p));
+        assert!(t.state.question.is_none(), "someone may still be asked");
+        let mut told = 0;
+        for _ in 0..60 {
+            told += count(&t.tick(idle(), Some(&p)), |a| {
+                matches!(a, LoopAction::Escalate(_))
+            });
+        }
+        assert_eq!(told, 1);
+        assert_eq!(
+            t.state.question.as_ref().map(|q| q.kind),
+            Some(QuestionKind::NobodyAsked)
+        );
+        p.requested_reviewers = vec!["dave".into()];
+        t.tick(idle(), Some(&p));
+        assert!(t.state.question.is_none());
+        assert_eq!(t.state.reviewer.as_deref(), Some("dave"));
+    }
+
+    #[test]
+    fn a_team_or_no_required_review_needs_nobody_picked() {
+        for team in [true, false] {
+            let mut t = Timeline::new(LoopGoal::Merged);
+            t.config.merge.reviewers.clear();
+            let mut p = pr();
+            green(&mut p);
+            p.team_requested = team;
+            if !team {
+                p.review_decision = None;
+            }
+            for _ in 0..60 {
+                t.tick(idle(), Some(&p));
+            }
+            assert!(t.state.question.is_none(), "team: {team}");
+        }
+    }
+
+    #[test]
+    fn an_ended_loop_keeps_its_question_until_the_pr_settles_it() {
+        let mut t = Timeline::new(LoopGoal::Merged);
+        let mut p = pr();
+        p.state = PrState::Closed;
+        t.tick(idle(), Some(&p));
+        assert_eq!(t.state.phase, LoopPhase::Failed);
+        let closed = t.state;
+        assert!(closed.question.is_some());
+        let after = |state: &LoopState, gone, pr| {
+            let mut s = state.clone();
+            settle_ended(&mut s, gone, pr);
+            s.question.is_some()
+        };
+        assert!(after(&closed, false, Some(PrState::Closed)));
+        assert!(!after(&closed, false, Some(PrState::Open)), "reopened");
+        assert!(!after(&closed, true, Some(PrState::Closed)), "session gone");
+        let mut budget = closed.clone();
+        budget.question.as_mut().unwrap().kind = QuestionKind::Budget;
+        assert!(after(&budget, false, Some(PrState::Open)));
+        assert!(!after(&budget, false, Some(PrState::Merged)));
+        assert!(!after(&budget, false, Some(PrState::Closed)));
+        // Pruning leaves it.
+        let mut loops = vec![closed];
+        loops.extend((0..FINISHED_KEPT as i64 + 5).map(|i| LoopState {
+            phase: LoopPhase::Merged,
+            finished_at: Some(1_000_000 + i),
+            ..LoopState::new("x", LoopGoal::Merged, 0)
+        }));
+        prune(&mut loops);
+        assert_eq!(loops.len(), FINISHED_KEPT + 1);
+        assert!(loops.iter().any(|l| l.question.is_some()));
+    }
+
+    /// As GitHub answered for a PR its queue threw out (names changed).
+    #[test]
+    fn an_eviction_is_read_with_the_checks_of_the_queues_commit() {
+        let answer = |event: serde_json::Value, entry: serde_json::Value| {
+            serde_json::json!({ "data": { "repository": { "pullRequest": {
+                "number": 7, "url": "https://github.com/o/r/pull/7", "state": "OPEN",
+                "headRefOid": "a1", "baseRefName": "main",
+                "reviewRequests": { "nodes": [
+                    { "requestedReviewer": {} }, { "requestedReviewer": { "slug": "core" } }
+                ] },
+                "mergeQueueEntry": entry,
+                "timelineItems": { "nodes": [event] },
+                "commits": { "nodes": [ { "commit": {
+                    "committedDate": "2026-12-23T19:00:00Z",
+                    "statusCheckRollup": { "contexts": { "nodes": [
+                        { "__typename": "CheckRun", "name": "pytest (2/8)", "status": "COMPLETED", "conclusion": "SUCCESS" }
+                    ] } }
+                } } ] }
+            } } } })
+        };
+        let removed = |reason: &str, actor: &str| {
+            serde_json::json!({
+                "__typename": "RemovedFromMergeQueueEvent",
+                "createdAt": "2026-12-23T19:42:54Z", "reason": reason,
+                "actor": { "__typename": actor, "login": "someone" },
+                "beforeCommit": { "statusCheckRollup": { "contexts": { "nodes": [
+                    { "__typename": "CheckRun", "name": "pytest (2/8)", "status": "COMPLETED", "conclusion": "FAILURE",
+                      "detailsUrl": "https://github.com/o/r/actions/runs/51/job/2" },
+                    { "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS" }
+                ] } } }
+            })
+        };
+        let null = serde_json::Value::Null;
+        let facts = parse_pr_facts(&answer(removed("failed_checks", "Bot"), null.clone())).unwrap();
+        assert_eq!(facts.ci, Some(CiStatus::Success), "the PR's own checks");
+        assert_eq!(facts.committed_at, "2026-12-23T19:00:00Z");
+        assert!(facts.team_requested && !facts.in_queue);
+        let e = facts.eviction.unwrap();
+        assert_eq!(e.at, "2026-12-23T19:42:54Z");
+        assert_eq!(
+            (e.failing, e.failing_runs),
+            (vec!["pytest (2/8)".to_string()], vec![51])
+        );
+        assert_eq!(e.by, None);
+
+        let by_hand = parse_pr_facts(&answer(removed("manual", "User"), null.clone())).unwrap();
+        assert_eq!(by_hand.eviction.unwrap().by.as_deref(), Some("someone"));
+        // A conflict has no commit to have failed.
+        let mut conflict = removed("merge_conflict", "Bot");
+        conflict["beforeCommit"] = null.clone();
+        let conflict = parse_pr_facts(&answer(conflict, null.clone())).unwrap();
+        assert!(conflict.eviction.unwrap().failing.is_empty());
+        let merged = parse_pr_facts(&answer(removed("merged", "Bot"), null)).unwrap();
+        assert!(merged.eviction.is_none());
+        let added = serde_json::json!({ "__typename": "AddedToMergeQueueEvent" });
+        let queued = parse_pr_facts(&answer(added, serde_json::json!({ "state": "QUEUED" })));
+        let queued = queued.unwrap();
+        assert!(queued.in_queue && queued.eviction.is_none());
     }
 
     #[test]

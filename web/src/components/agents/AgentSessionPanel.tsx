@@ -22,6 +22,7 @@ import {
   liveTerminals,
   parentAgent,
   resumable,
+  agentActivity,
   sessionActivity,
   sessionGoal,
   sessionRepos,
@@ -57,7 +58,8 @@ export function AgentSessionPanel({ project }: { project: ApiProject }) {
   const closed = project.closed_at != null;
   const activity = sessionActivity(project, live);
   const running = activity !== "stopped";
-  const attention = !closed && wantsAttention(activity);
+  // The agent's own: what its loop needs is said on the loop.
+  const attention = !closed && wantsAttention(agentActivity(project, live));
   const report = project.agent;
   const role = agentRole(project);
   const canResume = resumable(project, projects);
@@ -660,6 +662,16 @@ function LoopStrip({
             </span>
           )}
           {loop.detail && <div className="mt-0.5 break-words text-[10px] text-[var(--ok-text-muted)]">{loop.detail}</div>}
+        </div>
+      )}
+      {loop?.question && (
+        <div className="mb-1.5 rounded-[var(--ok-radius)] border border-[var(--ok-yellow)]/50 bg-[var(--ok-yellow)]/10 px-2 py-1.5 text-[11px] text-[var(--ok-text)]">
+          <div className="break-words leading-5">{loop.question}</div>
+          {!active && (
+            <button className={`${SMALL_BUTTON_CLASS} mt-1`} onClick={() => set(null, "Closing the question")}>
+              Got it
+            </button>
+          )}
         </div>
       )}
       <div className="flex flex-wrap gap-1.5">
