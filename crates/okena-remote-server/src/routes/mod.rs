@@ -240,6 +240,10 @@ pub fn build_router(
             axum::routing::post(claude::post_prompt),
         )
         .route(
+            "/v1/claude/terminals/{terminal_id}/queue/{prompt_id}",
+            axum::routing::post(claude::post_queue_change),
+        )
+        .route(
             "/v1/claude/terminals/{terminal_id}/dialogs/{dialog_id}",
             axum::routing::post(claude::post_dialog_decision),
         )

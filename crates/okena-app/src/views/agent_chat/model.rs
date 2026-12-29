@@ -453,6 +453,19 @@ pub(crate) fn dialog_questions(dialog: &ApiClaudeDialog) -> Option<Vec<Question>
     parsed.filter(|qs| !qs.is_empty())
 }
 
+/// `picks` (one list per question) with `text`, an answer in the user's own
+/// words, added: to the first question that has none, else to the last.
+pub(crate) fn answer_in_words(questions: &[Question], mut picks: Vec<Vec<String>>, text: &str) -> Vec<Vec<String>> {
+    let at = picks.iter().position(Vec::is_empty).unwrap_or(picks.len().saturating_sub(1));
+    if let (Some(question), Some(picked)) = (questions.get(at), picks.get_mut(at)) {
+        if !question.multi_select {
+            picked.clear();
+        }
+        picked.push(text.to_string());
+    }
+    picks
+}
+
 /// What a permission dialog asks to do, in one line: the tool and its most
 /// telling argument.
 pub(crate) fn dialog_summary(dialog: &ApiClaudeDialog) -> String {
@@ -1032,6 +1045,23 @@ mod tests {
         assert_eq!(dialog_summary(&bash), "Bash: cargo test -p x");
         let plan = dialog("ExitPlanMode", json!({"plan": "\n## Ship it\nsteps"}));
         assert_eq!(dialog_summary(&plan), "Plan: Ship it");
+    }
+
+    #[test]
+    fn words_answer_the_first_question_without_an_answer() {
+        let question = |multi_select| Question {
+            question: "?".into(),
+            header: None,
+            multi_select,
+            options: Vec::new(),
+        };
+        let own = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let two = [question(false), question(true)];
+        assert_eq!(answer_in_words(&two, vec![own(&[]), own(&[])], "x"), [own(&["x"]), own(&[])]);
+        assert_eq!(answer_in_words(&two, vec![own(&["a"]), own(&[])], "x"), [own(&["a"]), own(&["x"])]);
+        // All answered: more for a multiple choice, instead of a single one.
+        assert_eq!(answer_in_words(&two, vec![own(&["a"]), own(&["b"])], "x"), [own(&["a"]), own(&["b", "x"])]);
+        assert_eq!(answer_in_words(&two[..1], vec![own(&["a"])], "x"), [own(&["x"])]);
     }
 
     #[test]

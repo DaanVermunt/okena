@@ -135,6 +135,7 @@ pub(crate) async fn send_prompt(
         &ApiClaudePromptRequest {
             text,
             expect_session_id: None,
+            hold_while_busy: false,
         },
     )
     .await

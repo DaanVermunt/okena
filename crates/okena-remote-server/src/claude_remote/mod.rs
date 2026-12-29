@@ -32,6 +32,8 @@ pub(crate) enum ClaudeRemoteError {
     SessionNotFound,
     TerminalNotFound(String),
     DialogNotFound,
+    /// The queued prompt was delivered, cancelled or dropped.
+    QueuedPromptNotFound,
     NoTranscript,
     /// The daemon refused a command (unknown terminal, closed PTY, ...).
     Daemon(String),

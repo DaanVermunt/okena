@@ -485,7 +485,11 @@ pub enum ClaudeRemoteCmd {
 #[derive(Subcommand)]
 pub enum ClaudeHookCmd {
     /// `PermissionRequest` hook: wait for a remote decision and print it
-    Permission,
+    Permission {
+        /// The session's other hooks do not report to the daemon
+        #[arg(long)]
+        dialogs_only: bool,
+    },
     /// Any other hook event: report it to the daemon
     Event,
 }
@@ -1690,6 +1694,10 @@ mod tests {
         // Without `--` a stray argument is still an error, not a claude argument.
         assert!(Cli::try_parse_from(["okena", "claude", "start", "p:0", "--model"]).is_err());
         assert!(Cli::try_parse_from(["okena", "claude-remote", "hook", "permission"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["okena", "claude-remote", "hook", "permission", "--dialogs-only"])
+                .is_ok()
+        );
         assert!(Cli::try_parse_from(["okena", "claude-remote", "hook", "event"]).is_ok());
         assert!(Cli::try_parse_from(["okena", "claude-remote", "channel"]).is_ok());
         assert!(Cli::try_parse_from(["okena", "claude-remote", "hook"]).is_err());

@@ -34,6 +34,10 @@ const EXE_PLACEHOLDER: &str = "{exe}";
 /// How long an agent waits on one of okena's hooks before giving up on it.
 const HOOK_TIMEOUT_SECS: u64 = 10;
 
+/// How long the hook behind a question or permission in the chat waits for the
+/// answer. Claude shows its own dialog meanwhile.
+const DIALOG_HOOK_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// Default flags per agent for pointing it at okena's MCP server.
 ///
 /// Only agents whose flag is known are listed; anything else gets no injection
@@ -140,6 +144,12 @@ fn mcp_args(agent: &str, exe: &Path, settings: &AppSettings) -> Vec<String> {
 /// permission prompt once you answer. `Notification` is how Claude Code says
 /// it is blocked on you.
 ///
+/// `PermissionRequest` hands each dialog (a question, a permission, a plan) to
+/// okena, whose chat can then answer it. Claude's own dialog stays open beside
+/// it, and the first answer counts. Claude keeps the hook waiting when that is
+/// the terminal's, so the tool and turn hooks above also settle dialogs. Unix
+/// only, like the rest of Claude remote.
+///
 /// The status line is how okena learns the session's cost: Claude Code hands
 /// its status line the running total and writes it nowhere else. Unlike
 /// hooks, a status line set here replaces the user's own, so `okena
@@ -154,14 +164,23 @@ fn claude_hook_settings(exe: &str) -> serde_json::Value {
     };
     let on = |signal: &str| json!([{ "hooks": [command(signal)] }]);
     let on_every_tool = |signal: &str| json!([{ "matcher": "*", "hooks": [command(signal)] }]);
+    let mut hooks = json!({
+        "UserPromptSubmit": on("turn-started"),
+        "PreToolUse": on_every_tool("tool"),
+        "PostToolUse": on_every_tool("tool"),
+        "PostToolUseFailure": on_every_tool("tool"),
+        "Notification": on("needs-input"),
+        "Stop": on("turn-ended"),
+    });
+    if cfg!(unix) {
+        hooks["PermissionRequest"] = json!([{ "matcher": "*", "hooks": [{
+            "type": "command",
+            "command": format!("{} claude-remote hook permission --dialogs-only", shell_quote(exe)),
+            "timeout": DIALOG_HOOK_TIMEOUT_SECS,
+        }] }]);
+    }
     json!({
-        "hooks": {
-            "UserPromptSubmit": on("turn-started"),
-            "PreToolUse": on_every_tool("tool"),
-            "PostToolUse": on_every_tool("tool"),
-            "Notification": on("needs-input"),
-            "Stop": on("turn-ended"),
-        },
+        "hooks": hooks,
         "statusLine": {
             "type": "command",
             "command": format!("{} agent-event statusline", shell_quote(exe)),
@@ -719,6 +738,7 @@ mod tests {
             ("UserPromptSubmit", "turn-started"),
             ("PreToolUse", "tool"),
             ("PostToolUse", "tool"),
+            ("PostToolUseFailure", "tool"),
             ("Notification", "needs-input"),
             ("Stop", "turn-ended"),
         ] {
@@ -732,6 +752,18 @@ mod tests {
             assert_eq!(hooks[event][0]["hooks"][0]["type"], "command");
         }
         assert_eq!(hooks["PreToolUse"][0]["matcher"], "*");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claudes_dialogs_wait_for_an_answer_from_okena() {
+        let settings = claude_hook_settings("/opt/My Okena/okena");
+        let hook = &settings["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(
+            hook["command"],
+            "'/opt/My Okena/okena' claude-remote hook permission --dialogs-only"
+        );
+        assert!(hook["timeout"].as_u64() > Some(3600), "{hook}");
     }
 
     #[cfg(not(windows))]

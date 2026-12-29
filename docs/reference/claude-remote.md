@@ -15,6 +15,9 @@ selects how prompts are delivered.
 Only panes created after the change are affected, and `claude` must be started
 in them. Nothing is written to `~/.claude`.
 
+Dialogs need no setting for a `claude` that okena starts, see
+[Dialogs without the setting](#dialogs-without-the-setting).
+
 ## Where the chat is
 
 The chat is offered for a terminal whose `claude` is connected (hooks or MCP
@@ -47,8 +50,7 @@ channel attached; `claude_sessions` in `GET /v1/state`) or has an open dialog
   each code block under the pointer, and consecutive tool calls fold into one
   line ("Read 3
   files, ran 1 command") that opens to each call and its result's first line.
-  The line under the message box says when Claude waits for you, what is
-  queued and which subagents run, and what Claude runs with: how full its
+  The line under the message box says when Claude waits for you and which subagents run, and what Claude runs with: how full its
   context is, the model, the effort and the permission mode
   ([Run info](#run-info)). A copied picture or image file pastes into the box
   as an **Image** chip, among the text and edited like a letter; the pointer on
@@ -58,10 +60,12 @@ channel attached; `claude_sessions` in `GET /v1/state`) or has an open dialog
   microphone button starts the system's dictation in the box. A line at the end of the chat says what a
   working Claude is doing. The box takes vim keys with Settings → General →
   **Vim Mode** (`agent_chat_vim`), and names the mode whenever it is not
-  insert; Esc or Ctrl+C leaves a mode, and only Esc interrupts Claude. `AskUserQuestion` dialogs are cards with option buttons (a
-  lone single-choice question is answered on click), permission prompts have
-  Allow / Always allow / Deny. Enter sends; a prompt sent mid-turn says it was
-  queued; **Interrupt** (or Esc) sends Escape to the pane. Typing `/`, anywhere in
+  insert; Esc or Ctrl+C leaves a mode, and only Esc interrupts Claude. `AskUserQuestion` dialogs are cards with the options and their descriptions (a
+  lone single-choice question is answered on click); a message sent meanwhile is
+  the answer in your own words, to the first question without one. Permission prompts have
+  Allow / Always allow / Deny. Enter sends; a message sent mid-turn waits
+  in a list above the box, where it can be edited and cancelled
+  ([Queued prompts](#queued-prompts)); **Interrupt** (or Esc) sends Escape to the pane. Typing `/`, anywhere in
   the message, offers commands in a menu at the cursor, narrowed loosely by what
   follows it, with the selected one's description beside it: Claude's own and,
   when the daemon is on this machine, the `commands` and `skills` of the project
@@ -217,11 +221,12 @@ answering a dialog never does.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/claude/terminals/{id}?probe_foreground=` | Session: `session_id`, `hooks_attached`, `busy`, open `dialogs`, `running_subagents`, `pr_links`, `startup_dialog`, `startup_text`, `foreground_command`, `run` ([Run info](#run-info)) |
+| `GET /v1/claude/terminals/{id}?probe_foreground=` | Session: `session_id`, `hooks_attached`, `busy`, `queue` ([Queued prompts](#queued-prompts)), open `dialogs`, `running_subagents`, `pr_links`, `startup_dialog`, `startup_text`, `foreground_command`, `run` ([Run info](#run-info)) |
 | `GET /v1/claude/sessions/{session_id}` | The session of the pane that runs it, same shape as above (`terminal_id` names the pane); `404` when no pane does |
 | `GET /v1/claude/terminals/{id}/transcript?cursor=&before=&session_id=&agent_id=` | Transcript page, see [Transcript](#transcript) |
 | `GET /v1/claude/terminals/{id}/subagents` | The session's subagents, see [Subagents](#subagents) |
-| `POST /v1/claude/terminals/{id}/prompt` | `{ "text", "expect_session_id"? }` → `{ "delivery" }`, see [Prompts](#prompts) |
+| `POST /v1/claude/terminals/{id}/prompt` | `{ "text", "expect_session_id"?, "hold_while_busy"? }` → `{ "delivery" }`, see [Prompts](#prompts) |
+| `POST /v1/claude/terminals/{id}/queue/{prompt_id}` | `{ "action": "edit" \| "cancel" \| "hold" \| "release", "text"? }`, see [Queued prompts](#queued-prompts); `404` once the prompt left the queue |
 | `POST /v1/claude/terminals/{id}/dialogs/{dialog_id}` | `{ "decision": "allow" \| "deny" \| "answer", "always"?, "message"?, "answers"? }`; `404` once the dialog is answered or gone |
 
 Dialog ids are opaque strings, unique across daemon restarts. String values
@@ -313,6 +318,30 @@ with `/` always goes through the pane. A command that opens a picker (`/model`
 without an argument) can be answered only in the terminal. **Interrupt** sends
 Escape to the pane.
 
+### Queued prompts
+
+A session's `queue` lists the prompts the daemon holds until Claude's turn ends
+(`id`, `text`), next one first. `queued_prompts` counts those and the ones
+waiting for the channel server, which are out of reach. A prompt sent with
+`hold_while_busy`, as the desktop chat does, always joins the queue while Claude
+is in a turn or others wait: it does not go to the channel, and it is accepted
+without hooks as long as the pane's [agent status](agent-status.md) says Claude
+works. When nothing says so, it is typed at once and waits in Claude's own
+queue, where only the terminal can change it.
+
+`edit` replaces a prompt's text in its place. `hold` keeps it, and those behind
+it, from being delivered for 10 s, so it does not leave while someone edits it;
+the client repeats it, and `edit` or `release` ends it. An image that was
+already uploaded shows as its `@<path>` in an edit.
+
+One prompt is typed per turn, on the `Stop` hook or else by a check every second
+while the queue is not empty: once Claude is not `busy`, has no open dialog and
+is the pane's foreground process, and no list that a typed slash command opened
+(`/model`) waits for a choice. An interrupt ends the turn too, so the next
+prompt follows it. The queue is dropped when `claude` exits and, with hooks,
+when another session starts in the pane (`/clear`); it does not survive a daemon
+restart.
+
 ### Attached files
 
 A prompt attaches a file by mentioning it: `POST /v1/files/upload` stores it on
@@ -352,6 +381,28 @@ releases the waiting hook and removes the dialog from clients.
 
 `ExitPlanMode` carries `plan` and `planFilePath` only when Claude wrote a plan
 file; otherwise the plan is in the transcript.
+
+### Dialogs without the setting
+
+A `claude` that okena starts itself gets `--settings` with okena's status hooks
+(`agent-hooks-claude.json` in the profile), so the preload leaves it alone. That
+file holds the `PermissionRequest` hook too, as
+`okena claude-remote hook permission --dialogs-only`, whatever the setting is.
+Unix only, and only with `harness.agent_mcp_injection` on.
+
+With `dialogs_only` the hub keeps the dialog and nothing else: the session does
+not count as connected and has no turn state of its own, since no hook would end
+the turn. While a dialog is open the pane is busy, so no prompt is typed into it.
+
+Claude leaves the hook running when the terminal answers (only Esc there ends
+it). So `okena agent-event`, which runs after every tool and at the start and end
+of a turn, also posts to `/v1/claude/hook/event` with `dialogs_only`: a tool that
+ran closes the dialog that asked for it, a turn's start or end closes them all. A
+command allowed in the terminal keeps its card until it is done.
+
+A subagent's dialogs stay in the terminal: Claude refuses a background
+subagent's call by itself, which a waiting hook would hold up. A `claude` started
+before okena wrote the hook has none until it is started or resumed again.
 
 ## Transcript
 

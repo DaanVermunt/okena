@@ -12,6 +12,7 @@ mod composer;
 mod dictation;
 mod images;
 mod model;
+mod queue;
 mod select;
 #[cfg(test)]
 mod pane_tests;
@@ -28,7 +29,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use okena_core::claude_remote::{
     ApiClaudeDecision, ApiClaudeDialog, ApiClaudePromptDelivery, ApiClaudePromptRequest,
-    ApiClaudePromptResponse, ApiClaudeSession, ApiClaudeTranscriptPage,
+    ApiClaudePromptResponse, ApiClaudeQueueChange, ApiClaudeSession, ApiClaudeTranscriptPage,
 };
 use okena_markdown::{MarkdownDocument, MarkdownTextRun};
 use okena_transport::remote_action::{JsonRequestError, RemoteActionClient};
@@ -75,6 +76,21 @@ struct Pending {
     redrawn: bool,
 }
 
+impl Pending {
+    /// `text`, a `command` or not, that Claude just got, with `after` rows
+    /// before it.
+    fn new(text: String, after: usize, command: Option<LocalCommand>) -> Self {
+        Self {
+            text,
+            after,
+            at: Instant::now(),
+            answers: command == Some(LocalCommand::Answers),
+            done: false,
+            redrawn: false,
+        }
+    }
+}
+
 /// Claude opens a screen in its terminal for what was sent, so that is what
 /// should show.
 pub struct OpensTerminal;
@@ -116,6 +132,11 @@ pub struct AgentChat {
     /// Since when the agent has been working, for the working row's clock.
     working_since: Option<Instant>,
     pending: Option<Pending>,
+    /// The queued message in the message box, by id. What was being written
+    /// before waits in [`Drafts`].
+    editing: Option<String>,
+    /// How many rows there were when the queue was last read.
+    rows_at_queue: usize,
     /// The model Claude asks to confirm a switch to, on its screen.
     switch_to: Option<String>,
     _poll: Task<()>,
@@ -187,6 +208,8 @@ impl AgentChat {
             ComposerEvent::Escape => {
                 if this.clear_selection(cx) {
                     // What it was for.
+                } else if this.editing.is_some() {
+                    this.stop_editing(cx);
                 } else if this.switch_to.is_some() {
                     this.answer_switch(false, cx);
                 } else if this.activity() == ChatActivity::Working {
@@ -227,6 +250,8 @@ impl AgentChat {
             pane_activity: None,
             working_since: None,
             pending: None,
+            editing: None,
+            rows_at_queue: 0,
             switch_to: None,
             _poll: poll,
             _composer_events: composer_events,
@@ -253,6 +278,9 @@ impl AgentChat {
 
     /// Remember what the message box holds for when this agent is back in view.
     fn keep_draft(&self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
         let draft = self.composer.read(cx).draft(cx);
         let drafts = &mut cx.default_global::<Drafts>().0;
         match draft {
@@ -296,17 +324,21 @@ impl AgentChat {
     fn poll(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((client, terminal_id, query, command)) = this.update(cx, |this, _| {
+                let Ok((client, terminal_id, query, command, editing)) = this.update(cx, |this, _| {
                     let command = this.pending.as_mut().filter(|p| p.answers).map(|p| {
                         let redraw = !p.redrawn && p.at.elapsed() > REDRAW_AFTER;
                         p.redrawn |= redraw;
                         (p.text.clone(), redraw)
                     });
-                    (this.client.clone(), this.terminal_id.clone(), this.transcript.query(), command)
+                    (this.client.clone(), this.terminal_id.clone(), this.transcript.query(), command, this.editing.clone())
                 }) else {
                     break;
                 };
                 let fetched = crate::blocking::unblock(move || {
+                    // Before the queue is read, which says how that went.
+                    if let Some(id) = editing {
+                        let _gone = queue::change(&client, &terminal_id, &id, &ApiClaudeQueueChange::Hold);
+                    }
                     let mut fetched = fetch(&client, &terminal_id, &query);
                     // Last, so it shows what a command the transcript has did.
                     fetched.reply = command.and_then(|(command, redraw)| {
@@ -335,6 +367,7 @@ impl AgentChat {
         let mut changed = false;
         match fetched.session {
             Ok(session) => {
+                changed |= self.follow_queue(&session, cx);
                 if self.session.as_ref() != Some(&session) {
                     // Picks for a dialog that is gone mean nothing any more.
                     self.picks.retain(|(dialog, _), _| session.dialogs.iter().any(|d| d.id == *dialog));
@@ -394,7 +427,7 @@ impl AgentChat {
         let mut changed = self.switch_to != switch_to;
         self.switch_to = switch_to;
         // Its time starts when Claude gets it, and stops while it asks.
-        if self.switch_to.is_some() || self.session.as_ref().is_some_and(|s| s.queued_prompts > 0) {
+        if self.switch_to.is_some() || self.session.as_ref().is_some_and(|s| queue::handed_over(s) > 0) {
             pending.at = Instant::now();
         }
         // Without a conversation yet the transcript never has a command. One
@@ -431,6 +464,13 @@ impl AgentChat {
         if text.is_empty() || self.sending {
             return;
         }
+        if let Some(id) = self.editing.clone() {
+            self.save_edit(id, text, cx);
+            return;
+        }
+        if self.answer_in_words(&text, cx) {
+            return;
+        }
         // It may be asking something on its screen, which would get this as
         // the answer.
         if let Some(pending) = self.pending.as_ref().filter(|p| p.answers) {
@@ -454,16 +494,10 @@ impl AgentChat {
         let unsent = cx.default_global::<Drafts>().0.remove(&key);
         cx.spawn(async move |this, cx| {
             let result = crate::blocking::unblock(move || {
-                // Claude reads files on its own machine, so the images go there.
-                let mut paths = HashMap::new();
-                for (place, image) in images {
-                    let (extension, bytes) = images::for_claude(&image)?;
-                    let stored = client.upload_file(extension, bytes).map_err(|e| plain_error(&e))?;
-                    paths.insert(place, stored.path);
-                }
                 let body = ApiClaudePromptRequest {
-                    text: images::with_mentions(&text, &paths),
+                    text: upload_images(&client, &text, images)?,
                     expect_session_id: None,
+                    hold_while_busy: true,
                 };
                 let response = client
                     .post_json::<ApiClaudePromptResponse, _>(
@@ -485,24 +519,14 @@ impl AgentChat {
                     Ok((sent, response)) => {
                         this.composer.update(cx, |composer, cx| composer.set_value("", cx));
                         let queued = response.delivery == ApiClaudePromptDelivery::Queued;
-                        this.note = queued.then(|| match command {
-                            Some(LocalCommand::OpensScreen) => {
-                                "Queued: it opens in the terminal when Claude finishes this turn".to_string()
-                            }
-                            _ => "Queued: Claude gets it when it finishes this turn".to_string(),
-                        });
-                        if command == Some(LocalCommand::OpensScreen) && !queued {
+                        if queued {
+                            // It shows in the queue until Claude gets it.
+                            this.poll_now(cx);
+                        } else if command == Some(LocalCommand::OpensScreen) {
                             // Nothing to wait for here: what it does shows there.
                             cx.emit(OpensTerminal);
                         } else {
-                            this.pending = Some(Pending {
-                                text: sent,
-                                after: this.rows.len(),
-                                at: Instant::now(),
-                                answers: command == Some(LocalCommand::Answers),
-                                done: false,
-                                redrawn: false,
-                            });
+                            this.pending = Some(Pending::new(sent, this.rows.len(), command));
                         }
                         this.track_working();
                         this.scroll.scroll_to_bottom();
@@ -575,6 +599,38 @@ impl AgentChat {
             }
         }
         self.decide(dialog.id.clone(), ApiClaudeDecision::Answer { answers }, cx);
+    }
+
+    /// The questions Claude waits on, oldest dialog first.
+    fn open_questions(&self) -> Option<(ApiClaudeDialog, Vec<Question>)> {
+        let dialogs = &self.session.as_ref()?.dialogs;
+        dialogs.iter().find_map(|d| Some((d.clone(), model::dialog_questions(d)?)))
+    }
+
+    /// Take a message as the answer to the question Claude waits on. `false`
+    /// when there is none, or the message is a command or an edit of a queued one.
+    fn answer_in_words(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if text.starts_with('/') || self.editing.is_some() {
+            return false;
+        }
+        let Some((dialog, questions)) = self.open_questions() else {
+            return false;
+        };
+        cx.notify();
+        if !self.composer.read(cx).images_in(text).is_empty() {
+            self.note = Some("An answer can't hold images".to_string());
+            return true;
+        }
+        let key = |q: &Question| (dialog.id.clone(), q.question.clone());
+        let picks = questions.iter().map(|q| self.picks.get(&key(q)).cloned().unwrap_or_default()).collect();
+        for (q, picked) in questions.iter().zip(model::answer_in_words(&questions, picks, text)) {
+            self.picks.insert(key(q), picked);
+        }
+        self.note = None;
+        self.composer.update(cx, |composer, cx| composer.set_value("", cx));
+        cx.default_global::<Drafts>().0.remove(&self.draft_key());
+        self.submit_picks(&dialog, &questions, cx);
+        true
     }
 
     /// Put `text` on the clipboard and say so on the button `key` names.
@@ -661,6 +717,22 @@ impl AgentChat {
         self.docs.insert(key.to_string(), (text.to_string(), is_dark, doc.clone()));
         doc
     }
+}
+
+/// `text` as Claude gets it. Claude reads files on its own machine, so the
+/// `images` go there.
+fn upload_images(
+    client: &RemoteActionClient,
+    text: &str,
+    images: HashMap<char, std::sync::Arc<Image>>,
+) -> Result<String, String> {
+    let mut paths = HashMap::new();
+    for (place, image) in images {
+        let (extension, bytes) = images::for_claude(&image)?;
+        let stored = client.upload_file(extension, bytes).map_err(|e| plain_error(&e))?;
+        paths.insert(place, stored.path);
+    }
+    Ok(images::with_mentions(text, &paths))
 }
 
 /// One poll's requests. The transcript is only asked for once the session
@@ -818,16 +890,20 @@ impl Render for AgentChat {
             )
             .when(!dialogs.is_empty(), |d| {
                 d.child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(COLUMN))
-                        .mx_auto()
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .gap(px(8.0))
-                        .children(dialogs),
+                    // A long one scrolls, so the message box stays in view.
+                    div().id("agent-chat-dialogs").flex_shrink_0().max_h(relative(0.6)).overflow_y_scroll().child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(COLUMN))
+                            .mx_auto()
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .gap(px(8.0))
+                            .children(dialogs),
+                    ),
                 )
             })
+            .children(self.render_queue(cx))
             .child(self.render_composer(cx))
     }
 }
@@ -1142,7 +1218,7 @@ impl AgentChat {
                 let picked = self.picks.get(&(dialog.id.clone(), q.question.clone())).cloned().unwrap_or_default();
                 card = card
                     .child(div().text_size(ui_text_md(cx)).text_color(rgb(t.text_primary)).child(q.question.clone()))
-                    .child(h_flex().flex_wrap().gap(px(6.0)).children(q.options.iter().enumerate().map(|(oi, option)| {
+                    .child(v_flex().gap(px(6.0)).children(q.options.iter().enumerate().map(|(oi, option)| {
                         let label = option.label.clone();
                         let (dialog, questions) = (dialog.clone(), questions.clone());
                         option_button(
@@ -1152,14 +1228,25 @@ impl AgentChat {
                             &t,
                             cx,
                         )
-                        .when_some(option.description.clone(), |d, desc| {
-                            d.tooltip(move |window, cx| Tooltip::new(desc.clone()).build(window, cx))
+                        .debug_selector(|| format!("chat-option-{qi}-{oi}"))
+                        .when_some(option.description.clone().filter(|d| !d.is_empty()), |d, description| {
+                            d.child(div().text_color(rgb(t.text_muted)).child(description))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pick(&dialog, &questions, qi, label.clone(), cx);
                         }))
-                    })));
+                    })))
+                    // Answered in words, and waiting for the other questions.
+                    .children(picked.iter().filter(|p| !q.options.iter().any(|o| o.label == **p)).map(|words| {
+                        div().text_size(ui_text_ms(cx)).text_color(rgb(t.text_primary)).child(format!("Your answer: {words}"))
+                    }));
             }
+            card = card.child(
+                div()
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_muted))
+                    .child("Or type your own answer in the message box"),
+            );
             if !lone {
                 let (dialog, questions) = (dialog.clone(), questions.clone());
                 card = card.child(
@@ -1217,9 +1304,14 @@ impl AgentChat {
                 let s = if running.len() == 1 { "" } else { "s" };
                 status.push(format!("{} subagent{s}: {}", running.len(), running.join(", ")));
             }
-            if session.queued_prompts > 0 {
-                status.push(format!("{} queued", session.queued_prompts));
+            // The others are listed above the box.
+            let handed_over = queue::handed_over(session);
+            if handed_over > 0 {
+                status.push(format!("{handed_over} queued"));
             }
+        }
+        if self.editing.is_some() {
+            status.push("Editing a queued message: Enter saves, Esc cancels".to_string());
         }
         status.extend(self.note.clone());
 
@@ -1277,7 +1369,7 @@ impl AgentChat {
                                 )))
                             })
                             .child(
-                                icon("agent-chat-send", "icons/send.svg", "Send (Enter) · Shift+Enter for a new line")
+                                icon("agent-chat-send", "icons/send.svg", if self.editing.is_some() { "Save (Enter)" } else { "Send (Enter) · Shift+Enter for a new line" })
                                     .when(!can_send, |d| d.opacity(0.4))
                                     .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                             ),
