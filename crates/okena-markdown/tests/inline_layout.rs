@@ -8,9 +8,9 @@
 //! measured height stays at the natural multi-line text height.
 
 use gpui::prelude::*;
-use gpui::{AvailableSpace, Point, Size, TestAppContext, div, point, px};
+use gpui::{AvailableSpace, Context, Point, Render, Size, TestAppContext, Window, div, point, px};
 use okena_core::theme::DARK_THEME;
-use okena_markdown::{MarkdownDocument, MarkdownTextRun, RenderedNode};
+use okena_markdown::{MarkdownDocument, MarkdownTextRun, RenderedNode, ScrollingTable};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -329,4 +329,72 @@ fn frontmatter_text_runs_follow_flat_text_offsets(cx: &mut TestAppContext) {
         .collect::<Vec<_>>();
     assert_eq!(starts, [0, 7, 12, 21, 23]);
     assert_eq!(doc.plain_text, "title: Žluť\nitems:\n  • one\n");
+}
+
+/// How a table lies in a place `width` wide: its own bounds, and how far right
+/// its text goes. After `wheel`, if any.
+fn table_in(cx: &mut TestAppContext, md: &str, width: f32, wheel: Option<Point<gpui::Pixels>>) -> (gpui::Bounds<gpui::Pixels>, f32) {
+    struct Doc(MarkdownDocument, f32, Rc<RefCell<Vec<MarkdownTextRun>>>);
+    impl Render for Doc {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut runs = Vec::new();
+            let block = match self.0.render_node(0, &DARK_THEME, cx, None) {
+                Some(RenderedNode::Table { header, rows }) => {
+                    let rows = header.into_iter().chain(rows).map(|row| {
+                        runs.extend(row.text_runs);
+                        row.div
+                    });
+                    ScrollingTable::new("table", rows).into_any_element()
+                }
+                Some(RenderedNode::Simple { div, text_runs, .. }) => {
+                    runs = text_runs;
+                    div.into_any_element()
+                }
+                _ => div().into_any_element(),
+            };
+            *self.2.borrow_mut() = runs;
+            div().w(px(self.1)).child(block)
+        }
+    }
+    cx.update(gpui_component::init);
+    let runs: Rc<RefCell<Vec<MarkdownTextRun>>> = Default::default();
+    let doc = Doc(MarkdownDocument::parse(md), width, runs.clone());
+    let (_, vcx) = cx.add_window_view(|_, _| doc);
+    vcx.run_until_parked();
+    let table = vcx.debug_bounds("markdown-table").expect("a table");
+    if let Some(delta) = wheel {
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: table.center(),
+            delta: gpui::ScrollDelta::Pixels(delta),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+    }
+    let right = runs.borrow().iter().map(|run| f32::from(run.bounds().right())).fold(0.0, f32::max);
+    (table, right)
+}
+
+const WIDE_TABLE: &str = "| Backlog | Planned | In progress |\n| --- | --- | --- |\n\
+    | GL and VAT for first-time suppliers | Online developer onboarding, at risk | Invoice processing for everyone |\n";
+
+#[gpui::test]
+fn a_wide_table_scrolls_to_its_last_column(cx: &mut TestAppContext) {
+    let nested = format!("- Board:\n\n{}", WIDE_TABLE.lines().map(|l| format!("  {l}\n")).collect::<String>());
+    for md in [WIDE_TABLE, &nested] {
+        let (table, right) = table_in(cx, md, 400.0, None);
+        assert!(table.right() <= px(400.0), "{table:?} stays in its place");
+        assert!(right > 400.0, "{right}: there is more to the right");
+        let (_, down) = table_in(cx, md, 400.0, Some(point(px(0.0), px(-50.0))));
+        assert_eq!(down, right, "scrolling down is for the page");
+        let (table, right) = table_in(cx, md, 400.0, Some(point(px(-5000.0), px(0.0))));
+        assert!(right <= f32::from(table.right()), "{right} is in view in {table:?}");
+    }
+}
+
+#[gpui::test]
+fn a_narrow_table_does_not_scroll(cx: &mut TestAppContext) {
+    let md = "| a | b |\n| --- | --- |\n| one | two |\n";
+    let (table, right) = table_in(cx, md, 400.0, None);
+    assert_eq!(f32::from(table.size.width), 400.0, "its rows are as wide as the text around it");
+    assert_eq!(table_in(cx, md, 400.0, Some(point(px(-5000.0), px(0.0)))).1, right);
 }

@@ -8,6 +8,7 @@ mod copy;
 mod parser;
 mod render;
 mod style;
+mod table;
 mod types;
 
 use gpui::*;
@@ -17,6 +18,7 @@ use types::Node;
 
 pub use style::CODE_FONT;
 pub use style::DOC_MAX_WIDTH;
+pub use table::ScrollingTable;
 
 /// Type alias for markdown selection (1D character offset).
 pub type MarkdownSelection = SelectionState<usize>;

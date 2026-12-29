@@ -13,6 +13,7 @@ use super::style::{
     CODE_FONT, COMPACT_SCALE, MdColors, body_line_height, body_size, code_block_size, heading_style, inline_code_size,
     node_spacing, table_line_height,
 };
+use super::table::ScrollingTable;
 use super::types::{FmValue, Frontmatter, Inline, ListItem, Node, char_len};
 use super::{MarkdownDocument, MarkdownTextRun, RenderedNode, RenderedTextUnit};
 
@@ -719,14 +720,16 @@ impl MarkdownDocument {
                     text_runs.extend(unit.text_runs);
                     units.push(unit.div);
                 }
-                v_flex()
-                    .items_start()
-                    .max_w_full()
-                    .overflow_hidden()
+                // Where it is in the document tells it from the block's other
+                // tables.
+                div()
+                    .w_full()
+                    // With the gap to the next block, room for the scrollbar.
+                    .mb(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(rgb(c.surface_border))
-                    .children(units)
+                    .child(ScrollingTable::new(("markdown-table", base_offset), units))
             }
         }
     }

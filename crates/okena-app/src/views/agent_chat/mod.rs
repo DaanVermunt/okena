@@ -1041,15 +1041,17 @@ impl AgentChat {
                             )
                             .into_any_element()
                     }
-                    RenderedNode::Table { header, rows } => v_flex()
-                        .w_full()
-                        .children(header.into_iter().chain(rows).map(|line| {
+                    RenderedNode::Table { header, rows } => {
+                        let lines = header.into_iter().chain(rows).map(|line| {
                             self.shown.extend(line.text_runs.into_iter().map(|run| (row, run)));
                             line.div
-                        }))
-                        .into_any_element(),
+                        });
+                        okena_markdown::ScrollingTable::new("table", lines).into_any_element()
+                    }
                 };
-                Some(div().w_full().pt(above).pb(below).child(block).into_any_element())
+                // The id keeps how far a table is scrolled to that table.
+                let id = SharedString::from(format!("chat-block-{key}-{idx}"));
+                Some(div().id(id).w_full().pt(above).pb(below).child(block).into_any_element())
             })
             .collect()
     }
