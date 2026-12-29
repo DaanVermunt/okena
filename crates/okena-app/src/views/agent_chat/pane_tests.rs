@@ -302,6 +302,8 @@ fn the_conversation_is_selected_and_copied(cx: &mut TestAppContext) {
     // Held below the chat, it scrolls on to what comes next.
     vcx.update(|_, cx| {
         chat.update(cx, |chat, cx| {
+            // Reading the start, not following the end.
+            chat.follows_end = false;
             chat.rows.extend((0..60).map(|i| ChatRow::User { key: format!("m{i}"), text: format!("more {i}"), from_client: true }));
             cx.notify();
         })
@@ -317,8 +319,11 @@ fn the_conversation_is_selected_and_copied(cx: &mut TestAppContext) {
     vcx.simulate_mouse_up(below, MouseButton::Left, Modifiers::default());
     let long = copied(vcx);
     assert!(long.starts_with("so slow") && long.contains("more 58"), "{long}");
-    vcx.update(|_, cx| chat.read(cx).scroll.set_offset(point(px(0.0), px(0.0))));
-    vcx.update(|_, cx| chat.update(cx, |_, cx| cx.notify()));
+    vcx.update(|_, cx| chat.update(cx, |chat, cx| {
+        chat.scroll.set_offset(point(px(0.0), px(0.0)));
+        chat.scrolled_by_hand();
+        cx.notify();
+    }));
     vcx.run_until_parked();
 
     // Two clicks for a word; typing goes to the message and ends the selection.
@@ -361,6 +366,7 @@ fn a_wide_table_scrolls_inside_the_conversation(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     vcx.update(|_, cx| chat.update(cx, |chat, cx| {
         chat.scroll.set_offset(point(px(0.0), px(0.0)));
+        chat.scrolled_by_hand();
         cx.notify();
     }));
     // How far the table and the chat are scrolled, and where the last cell is.
@@ -773,4 +779,112 @@ fn a_question_is_answered_with_a_click_and_in_words(cx: &mut TestAppContext) {
     assert_eq!(body["decision"], "answer");
     assert_eq!(body["answers"], serde_json::json!({"Delete?": "No", "When?": "after lunch"}));
     vcx.update(|_, cx| assert_eq!(chat.read(cx).composer.read(cx).value(cx), "", "it was the answer, not a message"));
+}
+
+/// A conversation of 200 messages arrives while the chat is out of sight, as
+/// in a tab behind another, or before its first frame. It opens on the newest.
+#[gpui::test]
+fn a_chat_opens_on_its_newest_message(cx: &mut TestAppContext) {
+    struct Tab(Entity<AgentChat>, bool);
+    impl Render for Tab {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use gpui::prelude::FluentBuilder as _;
+            let chat = gpui::AnyView::from(self.0.clone()).cached(gpui::StyleRefinement::default().size_full());
+            div().size_full().when(self.1, |d| d.child(chat))
+        }
+    }
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        let theme = cx.new(|_| AppTheme::new(ThemeMode::Dark, true));
+        cx.set_global(GlobalTheme(theme));
+        let settings = cx.new(|_| SettingsState::new(Default::default()));
+        cx.set_global(GlobalSettings(settings));
+        cx.set_global(okena_ui::tokens::GlobalUiFontSize(|_| 13.0));
+    });
+    let session = serde_json::json!({
+        "terminal_id": "t", "has_transcript": true, "hooks_attached": false, "channel_attached": false,
+        "busy": false, "queued_prompts": 0, "dialogs": [],
+    });
+    let session: ApiClaudeSession = serde_json::from_value(session).unwrap();
+    let page = |from: usize, to: usize, reset: bool| {
+        let entries: Vec<_> = (from..to)
+            .map(|i| serde_json::json!({
+                "kind": "assistant", "uuid": format!("m{i}"), "text": format!("message {i}\n\n- one\n- two"),
+            }))
+            .collect();
+        let page = serde_json::json!({
+            "session_id": "s", "entries": entries, "cursor": to, "start": from, "reset": reset,
+        });
+        serde_json::from_value(page).unwrap()
+    };
+    for shown_first in [true, false] {
+        let config = serde_json::json!({"id": "c", "name": "x", "host": "127.0.0.1", "port": 1});
+        let client = RemoteActionClient::new(serde_json::from_value(config).unwrap(), String::new());
+        let (tab, vcx) = cx.add_window_view(|_, cx| {
+            let chat = cx.new(|cx| {
+                let mut chat = AgentChat::new(client, "t", None, cx);
+                chat._poll = gpui::Task::ready(());
+                chat
+            });
+            Tab(chat, shown_first)
+        });
+        vcx.simulate_resize(size(px(700.0), px(600.0)));
+        let chat = vcx.update(|_, cx| tab.read(cx).0.clone());
+        let arrives = |vcx: &mut VisualTestContext, page| {
+            vcx.run_until_parked();
+            chat.update(vcx, |chat, cx| {
+                chat.take(Fetched { session: Ok(session.clone()), page: Some(Ok(page)), reply: None }, cx);
+            });
+            // The rest of the window goes on drawing.
+            tab.update(vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+        };
+        let show = |vcx: &mut VisualTestContext, shown| {
+            tab.update(vcx, |tab, cx| {
+                tab.1 = shown;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+        };
+        let above_end = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let scroll = &chat.read(cx).scroll;
+                assert!(scroll.max_offset().y > px(1000.0), "{:?}", scroll.max_offset());
+                scroll.max_offset().y + scroll.offset().y
+            })
+        };
+
+        arrives(vcx, page(0, 200, true));
+        show(vcx, true);
+        assert_eq!(above_end(vcx), px(0.0), "opened, shown first: {shown_first}");
+        // More of it while the terminal shows.
+        show(vcx, false);
+        arrives(vcx, page(200, 230, false));
+        show(vcx, true);
+        assert_eq!(above_end(vcx), px(0.0), "back from the terminal, shown first: {shown_first}");
+
+        // A small step up holds through a redraw, and a larger one through a
+        // new message, in sight or not.
+        let wheel = |vcx: &mut VisualTestContext, y: f32| {
+            let delta = gpui::ScrollDelta::Pixels(point(px(0.0), px(y)));
+            vcx.simulate_event(gpui::ScrollEvent { position: point(px(300.0), px(200.0)), delta, ..Default::default() });
+            chat.update(vcx, |_, cx| cx.notify());
+        };
+        wheel(vcx, 10.0);
+        assert_eq!(above_end(vcx), px(10.0));
+        wheel(vcx, 190.0);
+        let offset = |vcx: &mut VisualTestContext| vcx.update(|_, cx| chat.read(cx).scroll.offset().y);
+        assert_eq!(above_end(vcx), px(200.0));
+        let reading = offset(vcx);
+        arrives(vcx, page(230, 231, false));
+        show(vcx, false);
+        arrives(vcx, page(231, 232, false));
+        show(vcx, true);
+        assert_eq!(offset(vcx), reading, "what is read stays in place");
+        // Back at the end, it follows again.
+        wheel(vcx, -5000.0);
+        arrives(vcx, page(232, 240, false));
+        assert_eq!(above_end(vcx), px(0.0));
+    }
 }

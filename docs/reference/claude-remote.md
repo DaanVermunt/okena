@@ -83,7 +83,8 @@ channel attached; `claude_sessions` in `GET /v1/state`) or has an open dialog
   session to **Terminal**. The conversation is selected with the mouse, across
   messages and opened tool calls (two clicks for a word, three for a line, Shift
   to extend), and copied with the copy shortcut, lists with their markers; folded
-  tool calls are left out. It polls `…/transcript` and
+  tool calls are left out. The chat opens on its newest message and follows it
+  until you scroll up or open a folded row. It polls `…/transcript` and
   `GET /v1/claude/terminals/{id}` every 1.2 s
   (`okena-app/src/views/agent_chat/`). It needs no setting: the transcript is
   found as in [Finding a pane's conversation](#finding-a-panes-conversation),

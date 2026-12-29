@@ -205,6 +205,7 @@ impl AgentChat {
         let new = (old.y - past * 0.2).clamp(-self.scroll.max_offset().y, px(0.0));
         if past != px(0.0) && new != old.y {
             self.scroll.set_offset(point(old.x, new));
+            self.scrolled_by_hand();
             cx.notify();
         }
         self.drag_text(pointer, cx);

@@ -119,6 +119,10 @@ pub struct AgentChat {
     /// Options picked so far, by dialog id and question.
     picks: HashMap<(String, String), Vec<String>>,
     scroll: ScrollHandle,
+    /// Whether the newest message stays in view. Kept here and applied on each
+    /// draw: a scroll asked for while the chat is out of sight is lost, and
+    /// the chat would come into view on its oldest message.
+    follows_end: bool,
     /// The text on screen that can be selected, each with the place of its row,
     /// as of the last frame.
     shown: Vec<(usize, MarkdownTextRun)>,
@@ -199,9 +203,7 @@ impl AgentChat {
                 this.clear_selection(cx);
                 // A growing box takes room from the chat above: whoever reads
                 // its end keeps seeing it.
-                if this.is_pinned() {
-                    this.scroll.scroll_to_bottom();
-                }
+                this.follows_end |= this.is_pinned();
                 cx.notify();
             }
             ComposerEvent::Submit => this.send(cx),
@@ -243,6 +245,7 @@ impl AgentChat {
             note: None,
             picks: HashMap::new(),
             scroll: ScrollHandle::new(),
+            follows_end: true,
             shown: Vec::new(),
             selection: None,
             _drag_scroll: None,
@@ -363,7 +366,7 @@ impl AgentChat {
     }
 
     fn take(&mut self, fetched: Fetched, cx: &mut Context<Self>) {
-        let pinned = self.is_pinned() && !self.is_selecting();
+        let follows = (self.follows_end || self.is_pinned()) && !self.is_selecting();
         let mut changed = false;
         match fetched.session {
             Ok(session) => {
@@ -406,9 +409,7 @@ impl AgentChat {
         // The working row's clock moves on every poll.
         changed |= self.working_since.is_some();
         if changed {
-            if pinned {
-                self.scroll.scroll_to_bottom();
-            }
+            self.follows_end = follows;
             cx.notify();
         }
     }
@@ -454,9 +455,18 @@ impl AgentChat {
     /// Whether the user is reading the end of the chat, so what arrives next
     /// should stay in view. Scrolled up, they are reading something older.
     fn is_pinned(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        let scrolled = -self.scroll.offset().y;
-        max - scrolled <= px(PIN_SLACK)
+        self.above_end() <= px(PIN_SLACK)
+    }
+
+    /// How far the chat is scrolled up from its end, as last drawn.
+    fn above_end(&self) -> Pixels {
+        self.scroll.max_offset().y + self.scroll.offset().y
+    }
+
+    /// The user scrolled: the end is only followed from the end itself, or the
+    /// next draw would undo a small step up.
+    fn scrolled_by_hand(&mut self) {
+        self.follows_end = self.above_end() < px(1.0);
     }
 
     fn send(&mut self, cx: &mut Context<Self>) {
@@ -529,7 +539,7 @@ impl AgentChat {
                             this.pending = Some(Pending::new(sent, this.rows.len(), command));
                         }
                         this.track_working();
-                        this.scroll.scroll_to_bottom();
+                        this.follows_end = true;
                     }
                     Err(error) => this.note = Some(format!("Not sent: {error}")),
                 }
@@ -812,6 +822,9 @@ impl Render for AgentChat {
                 .child(text)
         });
 
+        if self.follows_end && !self.is_selecting() {
+            self.scroll.scroll_to_bottom();
+        }
         self.shown.clear();
         let ends = self.selection_ends();
         let rows: Vec<AnyElement> = self
@@ -863,6 +876,11 @@ impl Render for AgentChat {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .on_scroll(cx.listener(|_, _, _, cx| {
+                        // Once the wheel has moved it.
+                        let chat = cx.entity();
+                        cx.defer(move |cx| chat.update(cx, |chat, _| chat.scrolled_by_hand()));
+                    }))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::press_text))
                     .child(
                         v_flex()
@@ -1050,6 +1068,8 @@ impl AgentChat {
     }
 
     fn toggle_row(&mut self, key: &str, cx: &mut Context<Self>) {
+        // What opens is read from its start.
+        self.follows_end = false;
         if !self.open_rows.remove(key) {
             self.open_rows.insert(key.to_string());
         }
