@@ -21,6 +21,10 @@ pub struct ClaudeHookRequest {
     /// The hook's stdin JSON, unchanged (`hook_event_name`, `session_id`,
     /// `tool_name`, `tool_input`, `permission_suggestions`, ...).
     pub input: serde_json::Value,
+    /// From a `claude` that reports only its dialogs, not its session and
+    /// turns: the hook says nothing about whether it is connected or busy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dialogs_only: bool,
 }
 
 /// Prompts handed to the MCP channel server by one long-poll round. Empty when

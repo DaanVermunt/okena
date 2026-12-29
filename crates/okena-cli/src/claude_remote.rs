@@ -37,8 +37,16 @@ const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 
 // ── Hooks ───────────────────────────────────────────────────────────────────
 
-pub fn cli_hook_permission() -> i32 {
-    match forward_hook(PERMISSION_PATH, PERMISSION_TIMEOUT) {
+/// `dialogs_only`: from a `claude` okena started, whose other hooks report
+/// through `okena agent-event` instead.
+pub fn cli_hook_permission(dialogs_only: bool) -> i32 {
+    let answer = read_hook_input().and_then(|input| {
+        if dialogs_only && is_subagents(&input) {
+            return Ok(Value::Null);
+        }
+        forward_hook(PERMISSION_PATH, PERMISSION_TIMEOUT, input, dialogs_only)
+    });
+    match answer {
         Ok(body) => {
             if let Some(output) = hook_output(&body) {
                 // Claude may already be gone; a failed write must not panic.
@@ -52,24 +60,50 @@ pub fn cli_hook_permission() -> i32 {
 }
 
 pub fn cli_hook_event() -> i32 {
-    if let Err(error) = forward_hook(EVENT_PATH, EVENT_TIMEOUT) {
+    if let Err(error) =
+        read_hook_input().and_then(|input| forward_hook(EVENT_PATH, EVENT_TIMEOUT, input, false))
+    {
         eprintln!("okena claude-remote: {error}");
     }
     0
 }
 
-/// Read the hook input from stdin and POST it to the daemon. Returns the
-/// response body as JSON.
-fn forward_hook(path: &str, timeout: Duration) -> Result<Value, String> {
+/// A background subagent has no dialog in the terminal: Claude refuses the
+/// call by itself, unless a hook that waits holds it up.
+fn is_subagents(input: &Value) -> bool {
+    input.get("agent_id").is_some_and(|id| !id.is_null())
+}
+
+/// Tell the daemon that a hook other than `PermissionRequest` ran, which may
+/// mean a dialog was answered in the terminal: Claude leaves the waiting hook
+/// running then. For a `claude` whose dialogs come from
+/// `hook permission --dialogs-only`.
+pub(crate) fn settle_dialogs(input: Value) -> Result<(), String> {
+    forward_hook(EVENT_PATH, EVENT_TIMEOUT, input, true).map(|_| ())
+}
+
+fn read_hook_input() -> Result<Value, String> {
     let mut stdin = String::new();
     std::io::stdin()
         .read_to_string(&mut stdin)
         .map_err(|e| format!("cannot read hook input: {e}"))?;
-    let input: Value =
-        serde_json::from_str(&stdin).map_err(|e| format!("invalid hook input: {e}"))?;
+    serde_json::from_str(&stdin).map_err(|e| format!("invalid hook input: {e}"))
+}
+
+/// POST a hook's input to the daemon. Returns the response body as JSON.
+fn forward_hook(
+    path: &str,
+    timeout: Duration,
+    input: Value,
+    dialogs_only: bool,
+) -> Result<Value, String> {
     let terminal_id = terminal_id().ok_or("OKENA_TERMINAL_ID is not set")?;
 
-    let body = ClaudeHookRequest { terminal_id, input };
+    let body = ClaudeHookRequest {
+        terminal_id,
+        input,
+        dialogs_only,
+    };
     let response = send_to_daemon(path, |client, url| {
         client.post(url).timeout(timeout).json(&body)
     })?;
@@ -379,6 +413,13 @@ mod tests {
         assert_eq!(delays, [1, 2, 4, 8, 10, 10]);
         backoff.reset();
         assert_eq!(backoff.next_delay(), CHANNEL_BACKOFF_MIN);
+    }
+
+    #[test]
+    fn only_the_main_agents_dialogs_wait() {
+        assert!(is_subagents(&json!({"agent_id": "a1", "tool_name": "Bash"})));
+        assert!(!is_subagents(&json!({"tool_name": "Bash"})));
+        assert!(!is_subagents(&json!({"agent_id": null})));
     }
 
     #[test]

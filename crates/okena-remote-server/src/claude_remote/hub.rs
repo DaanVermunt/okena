@@ -320,7 +320,8 @@ impl TerminalState {
 
     /// Hook state first, the daemon's `lifecycle` when no hook has reported.
     fn busy(&self, now: Instant, lifecycle: Option<AgentLifecycle>) -> Option<bool> {
-        if self.typed_prompt_pending(now) || self.channel.checking() {
+        // Anything typed while a dialog is open would answer it.
+        if self.typed_prompt_pending(now) || self.channel.checking() || !self.dialogs.is_empty() {
             return Some(true);
         }
         if self.gone {
@@ -594,7 +595,7 @@ impl ClaudeRemoteHub {
             let terminal = terminals.entry(request.terminal_id.clone()).or_default();
             // Claude waits on this hook, so its dialog is live even when the
             // session's own `SessionStart` has not arrived yet.
-            if terminal.accepts(&input) {
+            if !request.dialogs_only && terminal.accepts(&input) {
                 terminal.record_hook(&input);
                 terminal.mark_busy();
             }
@@ -628,6 +629,10 @@ impl ClaudeRemoteHub {
         request: ClaudeHookRequest,
     ) -> Result<(), ClaudeRemoteError> {
         let input = HookInput::parse(&request.input)?;
+        if request.dialogs_only {
+            self.settle_dialogs(&request.terminal_id, &input);
+            return Ok(());
+        }
         let mut cancelled = Vec::new();
         let mut prompt_to_type = None;
         let session_changed;
@@ -723,6 +728,28 @@ impl ClaudeRemoteHub {
             self.spawn_queued_typing(request.terminal_id, prompt, generation);
         }
         Ok(())
+    }
+
+    /// Close the dialogs the terminal answered, for a `claude` that reports no
+    /// more than its dialogs ([`ClaudeHookRequest::dialogs_only`]).
+    fn settle_dialogs(&self, terminal_id: &str, input: &HookInput) {
+        let settled = {
+            let mut terminals = self.terminals.lock();
+            let Some(terminal) = terminals.get_mut(terminal_id) else {
+                return;
+            };
+            match input.event {
+                HookEvent::PostToolUse | HookEvent::PostToolUseFailure => {
+                    terminal.take_matching_dialog(input).into_iter().collect()
+                }
+                HookEvent::UserPromptSubmit | HookEvent::Stop => terminal.take_all_dialogs(),
+                _ => Vec::new(),
+            }
+        };
+        if !settled.is_empty() {
+            settled.into_iter().for_each(OpenDialog::cancel);
+            self.bump_state_version();
+        }
     }
 
     /// Long-poll for prompts to deliver through the pane's MCP channel.
@@ -1881,6 +1908,14 @@ mod tests {
         ClaudeHookRequest {
             terminal_id: terminal_id.to_string(),
             input,
+            dialogs_only: false,
+        }
+    }
+
+    fn dialogs_only(terminal_id: &str, input: serde_json::Value) -> ClaudeHookRequest {
+        ClaudeHookRequest {
+            dialogs_only: true,
+            ..hook(terminal_id, input)
         }
     }
 
@@ -1934,10 +1969,20 @@ mod tests {
         String,
         tokio::task::JoinHandle<Result<serde_json::Value, ClaudeRemoteError>>,
     ) {
+        open_dialog_of(hub, hook(terminal_id, input)).await
+    }
+
+    async fn open_dialog_of(
+        hub: &Arc<ClaudeRemoteHub>,
+        request: ClaudeHookRequest,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<Result<serde_json::Value, ClaudeRemoteError>>,
+    ) {
+        let terminal_id = &request.terminal_id.clone();
         let known = dialog_ids(hub, terminal_id);
         let waiting = tokio::spawn({
             let hub = Arc::clone(hub);
-            let request = hook(terminal_id, input);
             async move { hub.permission_request(request).await }
         });
         for _ in 0..200 {
@@ -2239,6 +2284,48 @@ mod tests {
 
         assert!(hub.dialog_counts().is_empty());
         assert!(*version.borrow() > opened_version);
+    }
+
+    #[tokio::test]
+    async fn a_claude_that_reports_only_dialogs_is_not_connected_or_left_busy() {
+        let (hub, _version, _pty) = hub_with_daemon(claude_in_pane());
+        let ask = json!({"questions": [{"question": "Tea?", "options": [{"label": "Yes"}]}]});
+        let open = || open_dialog_of(&hub, dialogs_only("t1", permission("AskUserQuestion", ask.clone())));
+
+        let (id, waiting) = open().await;
+        let session = hub.session("t1", false).await.expect("session");
+        assert_eq!(session.dialogs.len(), 1);
+        assert_eq!(session.busy, Some(true));
+        assert!(!session.hooks_attached);
+        assert!(hub.session_terminals().is_empty());
+        // Typed now, it would answer the question.
+        assert!(matches!(
+            hub.send_prompt("t1", "go on".into(), None).await,
+            Err(ClaudeRemoteError::Busy)
+        ));
+        hub.decide("t1", &id, &ApiClaudeDecision::Allow { always: false })
+            .expect("open");
+        assert_ne!(answer_of(waiting).await, json!({}));
+        // No `Stop` will come, so nothing may count on one.
+        assert_ne!(hub.session("t1", false).await.expect("session").busy, Some(true));
+
+        // Answered in the terminal, which leaves the hook waiting.
+        let mut answered = ask.clone();
+        answered["answers"] = json!({"Tea?": "Yes"});
+        for settles in [
+            tool_event("PostToolUse", "AskUserQuestion", answered),
+            json!({"hook_event_name": "Stop"}),
+            json!({"hook_event_name": "UserPromptSubmit"}),
+        ] {
+            let (_, waiting) = open().await;
+            let other = tool_event("PostToolUse", "Bash", json!({"command": "ls"}));
+            hub.hook_event(dialogs_only("t1", other)).expect("valid");
+            assert_eq!(dialog_ids(&hub, "t1").len(), 1);
+            hub.hook_event(dialogs_only("t1", settles)).expect("valid");
+            assert_eq!(answer_of(waiting).await, json!({}));
+            assert!(hub.dialog_counts().is_empty());
+        }
+        assert!(!hub.session("t1", false).await.expect("session").hooks_attached);
     }
 
     #[tokio::test]

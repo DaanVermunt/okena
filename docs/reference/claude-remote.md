@@ -15,6 +15,9 @@ selects how prompts are delivered.
 Only panes created after the change are affected, and `claude` must be started
 in them. Nothing is written to `~/.claude`.
 
+Dialogs need no setting for a `claude` that okena starts, see
+[Dialogs without the setting](#dialogs-without-the-setting).
+
 ## Where the chat is
 
 The chat is offered for a terminal whose `claude` is connected (hooks or MCP
@@ -57,8 +60,9 @@ channel attached; `claude_sessions` in `GET /v1/state`) or has an open dialog
   microphone button starts the system's dictation in the box. A line at the end of the chat says what a
   working Claude is doing. The box takes vim keys with Settings → General →
   **Vim Mode** (`agent_chat_vim`), and names the mode whenever it is not
-  insert; Esc or Ctrl+C leaves a mode, and only Esc interrupts Claude. `AskUserQuestion` dialogs are cards with option buttons (a
-  lone single-choice question is answered on click), permission prompts have
+  insert; Esc or Ctrl+C leaves a mode, and only Esc interrupts Claude. `AskUserQuestion` dialogs are cards with the options and their descriptions (a
+  lone single-choice question is answered on click); a message sent meanwhile is
+  the answer in your own words, to the first question without one. Permission prompts have
   Allow / Always allow / Deny. Enter sends; a message sent mid-turn waits
   in a list above the box, where it can be edited and cancelled
   ([Queued prompts](#queued-prompts)); **Interrupt** (or Esc) sends Escape to the pane. Typing `/`, anywhere in
@@ -377,6 +381,28 @@ releases the waiting hook and removes the dialog from clients.
 
 `ExitPlanMode` carries `plan` and `planFilePath` only when Claude wrote a plan
 file; otherwise the plan is in the transcript.
+
+### Dialogs without the setting
+
+A `claude` that okena starts itself gets `--settings` with okena's status hooks
+(`agent-hooks-claude.json` in the profile), so the preload leaves it alone. That
+file holds the `PermissionRequest` hook too, as
+`okena claude-remote hook permission --dialogs-only`, whatever the setting is.
+Unix only, and only with `harness.agent_mcp_injection` on.
+
+With `dialogs_only` the hub keeps the dialog and nothing else: the session does
+not count as connected and has no turn state of its own, since no hook would end
+the turn. While a dialog is open the pane is busy, so no prompt is typed into it.
+
+Claude leaves the hook running when the terminal answers (only Esc there ends
+it). So `okena agent-event`, which runs after every tool and at the start and end
+of a turn, also posts to `/v1/claude/hook/event` with `dialogs_only`: a tool that
+ran closes the dialog that asked for it, a turn's start or end closes them all. A
+command allowed in the terminal keeps its card until it is done.
+
+A subagent's dialogs stay in the terminal: Claude refuses a background
+subagent's call by itself, which a waiting hook would hold up. A `claude` started
+before okena wrote the hook has none until it is started or resumed again.
 
 ## Transcript
 

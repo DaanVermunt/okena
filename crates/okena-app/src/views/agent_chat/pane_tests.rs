@@ -692,3 +692,85 @@ fn queued_messages_are_edited_and_cancelled(cx: &mut TestAppContext) {
     until(vcx, "the edit ends", &|chat, _| chat.editing.is_none() && chat.note.is_some());
     assert!(vcx.update(|_, cx| boxed("third")(chat.read(cx), cx)));
 }
+
+/// Claude asks two things: one is answered with a click, the other in the
+/// message box, and both go to the daemon as one answer.
+#[gpui::test]
+fn a_question_is_answered_with_a_click_and_in_words(cx: &mut TestAppContext) {
+    use std::io::{Read as _, Write as _};
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        let theme = cx.new(|_| AppTheme::new(ThemeMode::Dark, true));
+        cx.set_global(GlobalTheme(theme));
+        let settings = cx.new(|_| SettingsState::new(Default::default()));
+        cx.set_global(GlobalSettings(settings));
+        cx.set_global(okena_ui::tokens::GlobalUiFontSize(|_| 13.0));
+    });
+    let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = serde_json::json!({
+        "id": "c", "name": "x", "host": "127.0.0.1", "port": daemon.local_addr().unwrap().port(),
+    });
+    let asked = std::thread::spawn(move || {
+        let (mut stream, _) = daemon.accept().unwrap();
+        let mut asked = String::new();
+        while !asked.contains("}}") {
+            let mut some = [0; 4096];
+            let n = stream.read(&mut some).unwrap();
+            assert!(n > 0, "{asked}");
+            asked.push_str(&String::from_utf8_lossy(&some[..n]));
+        }
+        write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}").unwrap();
+        asked
+    });
+    let client = RemoteActionClient::new(serde_json::from_value(config).unwrap(), String::new());
+    let question = |text: &str| serde_json::json!({
+        "question": text, "header": "h", "multiSelect": false,
+        "options": [{"label": "Yes", "description": "Frees 104 GB"}, {"label": "No", "description": "Keeps all"}],
+    });
+    let session: ApiClaudeSession = serde_json::from_value(serde_json::json!({
+        "terminal_id": "t", "has_transcript": true, "hooks_attached": false, "channel_attached": false,
+        "busy": true, "queued_prompts": 0,
+        "dialogs": [{
+            "id": "d1", "tool_name": "AskUserQuestion", "permission_suggestions": [], "created_at_ms": 1,
+            "tool_input": {"questions": [question("Delete?"), question("When?")]},
+        }],
+    }))
+    .unwrap();
+    let (chat, vcx) = cx.add_window_view(|_, cx| {
+        let mut chat = AgentChat::new(client, "t", None, cx);
+        chat._poll = gpui::Task::ready(());
+        chat.session = Some(session);
+        chat
+    });
+    vcx.run_until_parked();
+
+    let second = vcx.debug_bounds("chat-option-0-1").expect("the options show").center();
+    vcx.simulate_click(second, Modifiers::default());
+    let write = |vcx: &mut VisualTestContext, text: &str| {
+        vcx.update(|_, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.composer.update(cx, |c, cx| c.set_value(text, cx));
+                chat.send(cx);
+            })
+        });
+    };
+    // A queued message being edited is saved, and answers nothing.
+    vcx.update(|_, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.editing = Some("q1".into());
+            chat.composer.update(cx, |c, cx| c.set_value("better", cx));
+            assert!(!chat.answer_in_words("better", cx));
+            chat.editing = None;
+        })
+    });
+    write(vcx, "after lunch");
+    vcx.run_until_parked();
+
+    let asked = asked.join().unwrap();
+    assert!(asked.starts_with("POST /v1/claude/terminals/t/dialogs/d1 "), "{asked}");
+    let body: serde_json::Value = serde_json::from_str(asked.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["decision"], "answer");
+    assert_eq!(body["answers"], serde_json::json!({"Delete?": "No", "When?": "after lunch"}));
+    vcx.update(|_, cx| assert_eq!(chat.read(cx).composer.read(cx).value(cx), "", "it was the answer, not a message"));
+}

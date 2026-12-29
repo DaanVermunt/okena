@@ -46,7 +46,32 @@ pub fn run(signal: &str, payload: Option<&str>) -> i32 {
     if let Err(e) = post(&terminal_id, event, pushed_from) {
         eprintln!("okena agent-event: {e}");
     }
+    if let Some(hook) = settling_hook(signal, stdin.as_deref())
+        && let Err(e) = super::claude_remote::settle_dialogs(hook)
+    {
+        eprintln!("okena agent-event: {e}");
+    }
     0
+}
+
+/// The hook input that tells the daemon a dialog okena shows may have been
+/// answered in the terminal: the tool it was about ran, or the turn is over.
+/// Without what the tool returned, which can be long.
+fn settling_hook(signal: &str, stdin: Option<&str>) -> Option<Value> {
+    match signal {
+        "turn-started" => Some(serde_json::json!({"hook_event_name": "UserPromptSubmit"})),
+        "turn-ended" => Some(serde_json::json!({"hook_event_name": "Stop"})),
+        "tool" => {
+            let mut input = serde_json::from_str::<Value>(stdin?).ok()?;
+            let event = input.get("hook_event_name")?.as_str()?;
+            if !matches!(event, "PostToolUse" | "PostToolUseFailure") {
+                return None;
+            }
+            input.as_object_mut()?.remove("tool_response");
+            Some(input)
+        }
+        _ => None,
+    }
 }
 
 /// Claude Code's status line, as okena sets it for the agents it launches.
@@ -702,8 +727,24 @@ fn post(
 mod tests {
     use super::{
         interpret, own_status_line, push_dir, pushed_from, reported_cost, settings_files,
-        usage_report,
+        settling_hook, usage_report,
     };
+
+    #[test]
+    fn a_tool_that_ran_and_a_turns_end_settle_dialogs() {
+        let ran = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":"long"}"#;
+        assert_eq!(
+            settling_hook("tool", Some(ran)),
+            Some(serde_json::json!({
+                "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}
+            }))
+        );
+        // Before it runs, the dialog is still to come.
+        assert_eq!(settling_hook("tool", Some(r#"{"hook_event_name":"PreToolUse"}"#)), None);
+        assert_eq!(settling_hook("tool", Some("")), None);
+        assert_eq!(settling_hook("needs-input", Some(ran)), None);
+        assert_eq!(settling_hook("turn-ended", None).unwrap()["hook_event_name"], "Stop");
+    }
 
     #[test]
     fn opencodes_plugin_signals_mean_what_claudes_hooks_do() {

@@ -468,6 +468,9 @@ impl AgentChat {
             self.save_edit(id, text, cx);
             return;
         }
+        if self.answer_in_words(&text, cx) {
+            return;
+        }
         // It may be asking something on its screen, which would get this as
         // the answer.
         if let Some(pending) = self.pending.as_ref().filter(|p| p.answers) {
@@ -596,6 +599,38 @@ impl AgentChat {
             }
         }
         self.decide(dialog.id.clone(), ApiClaudeDecision::Answer { answers }, cx);
+    }
+
+    /// The questions Claude waits on, oldest dialog first.
+    fn open_questions(&self) -> Option<(ApiClaudeDialog, Vec<Question>)> {
+        let dialogs = &self.session.as_ref()?.dialogs;
+        dialogs.iter().find_map(|d| Some((d.clone(), model::dialog_questions(d)?)))
+    }
+
+    /// Take a message as the answer to the question Claude waits on. `false`
+    /// when there is none, or the message is a command or an edit of a queued one.
+    fn answer_in_words(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if text.starts_with('/') || self.editing.is_some() {
+            return false;
+        }
+        let Some((dialog, questions)) = self.open_questions() else {
+            return false;
+        };
+        cx.notify();
+        if !self.composer.read(cx).images_in(text).is_empty() {
+            self.note = Some("An answer can't hold images".to_string());
+            return true;
+        }
+        let key = |q: &Question| (dialog.id.clone(), q.question.clone());
+        let picks = questions.iter().map(|q| self.picks.get(&key(q)).cloned().unwrap_or_default()).collect();
+        for (q, picked) in questions.iter().zip(model::answer_in_words(&questions, picks, text)) {
+            self.picks.insert(key(q), picked);
+        }
+        self.note = None;
+        self.composer.update(cx, |composer, cx| composer.set_value("", cx));
+        cx.default_global::<Drafts>().0.remove(&self.draft_key());
+        self.submit_picks(&dialog, &questions, cx);
+        true
     }
 
     /// Put `text` on the clipboard and say so on the button `key` names.
@@ -855,14 +890,17 @@ impl Render for AgentChat {
             )
             .when(!dialogs.is_empty(), |d| {
                 d.child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(COLUMN))
-                        .mx_auto()
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .gap(px(8.0))
-                        .children(dialogs),
+                    // A long one scrolls, so the message box stays in view.
+                    div().id("agent-chat-dialogs").flex_shrink_0().max_h(relative(0.6)).overflow_y_scroll().child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(COLUMN))
+                            .mx_auto()
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .gap(px(8.0))
+                            .children(dialogs),
+                    ),
                 )
             })
             .children(self.render_queue(cx))
@@ -1180,7 +1218,7 @@ impl AgentChat {
                 let picked = self.picks.get(&(dialog.id.clone(), q.question.clone())).cloned().unwrap_or_default();
                 card = card
                     .child(div().text_size(ui_text_md(cx)).text_color(rgb(t.text_primary)).child(q.question.clone()))
-                    .child(h_flex().flex_wrap().gap(px(6.0)).children(q.options.iter().enumerate().map(|(oi, option)| {
+                    .child(v_flex().gap(px(6.0)).children(q.options.iter().enumerate().map(|(oi, option)| {
                         let label = option.label.clone();
                         let (dialog, questions) = (dialog.clone(), questions.clone());
                         option_button(
@@ -1190,14 +1228,25 @@ impl AgentChat {
                             &t,
                             cx,
                         )
-                        .when_some(option.description.clone(), |d, desc| {
-                            d.tooltip(move |window, cx| Tooltip::new(desc.clone()).build(window, cx))
+                        .debug_selector(|| format!("chat-option-{qi}-{oi}"))
+                        .when_some(option.description.clone().filter(|d| !d.is_empty()), |d, description| {
+                            d.child(div().text_color(rgb(t.text_muted)).child(description))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pick(&dialog, &questions, qi, label.clone(), cx);
                         }))
-                    })));
+                    })))
+                    // Answered in words, and waiting for the other questions.
+                    .children(picked.iter().filter(|p| !q.options.iter().any(|o| o.label == **p)).map(|words| {
+                        div().text_size(ui_text_ms(cx)).text_color(rgb(t.text_primary)).child(format!("Your answer: {words}"))
+                    }));
             }
+            card = card.child(
+                div()
+                    .text_size(ui_text_ms(cx))
+                    .text_color(rgb(t.text_muted))
+                    .child("Or type your own answer in the message box"),
+            );
             if !lone {
                 let (dialog, questions) = (dialog.clone(), questions.clone());
                 card = card.child(

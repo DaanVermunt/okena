@@ -473,7 +473,9 @@ fn dispatch(cli: Cli) -> i32 {
         },
         Command::ClaudeRemote { cmd } => match cmd {
             ClaudeRemoteCmd::Hook { cmd } => match cmd {
-                ClaudeHookCmd::Permission => claude_remote::cli_hook_permission(),
+                ClaudeHookCmd::Permission { dialogs_only } => {
+                    claude_remote::cli_hook_permission(dialogs_only)
+                }
                 ClaudeHookCmd::Event => claude_remote::cli_hook_event(),
             },
             ClaudeRemoteCmd::Channel => claude_remote::cli_channel(),
