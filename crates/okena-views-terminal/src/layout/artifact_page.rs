@@ -16,6 +16,7 @@ use gpui_component::{h_flex, v_flex};
 use okena_core::api::ArtifactPage;
 use okena_files::theme::theme;
 use okena_ui::icon_button::icon_button;
+#[cfg(target_os = "macos")]
 use okena_ui::resize_handle::HANDLE_OVERHANG;
 use okena_ui::tokens::ui_text_ms;
 use okena_workspace::state::{WindowId, Workspace};
