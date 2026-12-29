@@ -31,7 +31,12 @@ pub fn session_state(
     let activity = live
         .iter()
         .find_map(|tid| ws.agent_activity(&session.id, tid));
-    card_state(!live.is_empty(), activity)
+    let question = session
+        .agent
+        .as_ref()
+        .and_then(|a| a.looped.as_ref())
+        .is_some_and(|l| l.question.is_some());
+    card_state(!live.is_empty(), activity).with_loop_question(question)
 }
 
 /// Wanting you first, then working, then the rest.

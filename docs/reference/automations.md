@@ -191,6 +191,16 @@ comment, and the label when the claim added it.
 | closed or deleted | none, or closed unmerged | freed |
 | open (or waiting for review) | anything else | held |
 
+A [looped](#loops) session follows its loop instead, for as long as it is
+open: what the agent reports does not end the claim.
+
+| Loop | PR | Outcome |
+|---|---|---|
+| running | anything but merged | held |
+| reached its goal (`done`, `merged`) | open or merged | done |
+| failed | none or open | held: a person has to look |
+| stopped by hand, or loops turned off | any | the table above |
+
 *Done* writes `<prefix>:done` in place of `<prefix>:running` and a comment
 with the PR. *Freed* takes the label and the claim comment off, so the
 ticket can be picked up again; a project run writes `<prefix>:failed` instead.
@@ -242,7 +252,7 @@ with, set with `automations_set_secret`.
 A loop carries an agent session's pull request to a goal without you
 chasing it. The supervisor is code, not a model. Each minute it reads the
 PR (one `gh api graphql` call: state, head commit, mergeability, review
-decision, threads, checks, auto-merge, requested reviewers), looks at the
+decision, threads, checks, auto-merge, merge queue, requested reviewers), looks at the
 agent, and wakes the agent with a nudge when there is something new for it.
 
 - **Goals.**
@@ -267,6 +277,7 @@ waits. Each nudge is a flow from the knowledge store
 | The branch conflicts with its base | `loop-conflict` | on a new head commit |
 | CI failed, with nothing still running: the failing checks and the last 60 lines of the first failing run's log | `loop-ci-failed` | on a new head commit, or another set of failing checks |
 | Unresolved review threads, or changes requested | `loop-review` | the thread count rises; changes are requested on a new head |
+| GitHub threw the PR out of its [merge queue](#the-merge-queue) (`merged` only): why, the checks that failed on the queue's own commit, and the last 60 lines of the first one's log | `loop-queue` | it is thrown out again |
 | The branch is behind a base it must be up to date with | `loop-behind` | on a new head commit |
 | The agent reported `done` or `ready_for_review` with work left for it | `loop-not-done` | it reports again |
 | Idle `stall_minutes` with work left for it | `loop-stalled` | after it has worked and stopped again |
@@ -328,7 +339,7 @@ Waiting is free. CI running, a reviewer who has not reviewed, or GitHub not
 having merged yet spends no nudge, and an agent that stops to wait for them is
 not nudged. A loop can wait a weekend for a review and still have its whole
 budget on Monday. After `max_nudges` nudges, the next fact ends the loop as
-failed, and you are told.
+failed, and you are [asked](#questions).
 
 ### Reviewers and merging
 
@@ -337,8 +348,48 @@ These steps never spend the budget:
 - **Asking a reviewer.** Once CI is green (or at once with `wait_for_ci_before_review: false`), the loop asks the next login from `merge.reviewers`. The list is shared across loops, so each loop takes the next login, and the PR's author is skipped. A PR that already has a review request keeps that reviewer. A reviewer picked from the `review required` chip is the loop's reviewer from then on.
 - **Asking again.** A reviewer who drops off the request list without approving (they left comments, requested changes, or a push dismissed their approval) is asked again once CI is green, no thread is open and a newer commit is pushed than the one they were asked on: once per push. Requested changes count as answered only after a push. Reminders and escalation count from the new request.
 - **Reminding.** After `remind_minutes` without a review, while nothing is left for the agent, the loop leaves a comment mentioning the reviewer (the `loop-remind-reviewer` partial).
-- **Escalating.** After `escalate_minutes` you get a notification. The same path tells you when a PR is closed unmerged or the budget runs out.
-- **Auto-merge** (`merged` only). The loop arms auto-merge with `gh pr merge --auto --<method>` on a non-draft PR. If GitHub clears it (a merge-queue eviction), it is armed again once per new head commit. **Stop loop**, `--goal off`, closing the session, and switching the goal to `reviewed` all disarm the auto-merge the loop armed (`gh pr merge --disable-auto`).
+- **Nobody to ask.** With `merge.reviewers` empty (or only the PR's author) and no person or team asked on the PR, you are [asked](#questions) to pick someone, five minutes after the PR is ready for review. Not for a `merged` loop on a repository that requires no review.
+- **Escalating.** After `escalate_minutes` you are [asked](#questions).
+- **Auto-merge** (`merged` only). The loop arms auto-merge with `gh pr merge --auto --<method>` on a non-draft PR. It is armed once per head commit; a PR in the [merge queue](#the-merge-queue) is left alone. **Stop loop**, `--goal off`, closing the session, and switching the goal to `reviewed` all disarm the auto-merge the loop armed (`gh pr merge --disable-auto`).
+
+### The merge queue
+
+A repository with a merge queue tests the branch merged with the base and
+the pull requests ahead of it, so a PR can fail there with its own checks
+green. GitHub then takes it out and leaves it, and nothing on the PR changes.
+A `merged` loop reads the queue's last event:
+
+- **Thrown out by GitHub.** The agent gets `loop-queue`. If it pushes a fix,
+  auto-merge is armed on the new commit, which queues the PR again. If it
+  leaves the branch as it was (a flaky test, another PR's fault), the PR is
+  queued again after the agent has been idle for three minutes. An agent that
+  waits on an answer from you keeps it out.
+- **Thrown out three times on one commit.** It is not queued again; you are
+  [asked](#questions).
+- **GitHub refuses to take it back.** You are asked.
+- **Taken out by a person.** It is not queued again; you are asked. A push
+  also takes a PR out, in the pusher's name: that is no eviction.
+
+Queueing it by hand, a push, or setting the loop's goal again lets the loop go on.
+
+### Questions
+
+What only a person can settle is kept on the loop (`question`, on the
+session's `loop`) until it is settled, and not only sent as a notification,
+which nobody sees with no client connected. The panel shows it on the loop,
+and a session whose agent runs counts as one that needs you in every list.
+
+| Question | Settled by |
+|---|---|
+| A reviewer has not reviewed for `escalate_minutes` | the review, or new work on the PR |
+| Nobody is asked to review | someone (or a team) being asked, an approval |
+| The PR stays out of the merge queue | it is back in, a push, or the goal set again |
+| The loop spent its nudges | the PR merged or closed |
+| The PR was closed without merging | it is reopened or merged |
+
+The last two are on a loop that has ended. They are checked every five
+minutes, and **Got it** (`loop_set` with no goal) takes them off too, as does
+starting a new loop.
 
 ### Config
 
@@ -351,7 +402,7 @@ These steps never spend the budget:
     "max_nudges": 8,
     "merge": {
       "method": "squash",             // squash | merge | rebase
-      "reviewers": ["alice", "bob"],  // asked in turn; empty asks nobody
+      "reviewers": ["alice", "bob"],  // asked in turn; empty asks nobody, and tells you
       "remind_minutes": 60,
       "escalate_minutes": 240,
       "wait_for_ci_before_review": true
@@ -362,7 +413,7 @@ These steps never spend the budget:
 
 Loops run inside the supervisor loop. Their state is kept in
 `automations_state.json` (`loops`), along with the 30 most recent loops that
-ended. The `loop_status` and `supervisor_status` actions list them.
+ended and any with a question open. The `loop_status` and `supervisor_status` actions list them.
 
 ## Orchestrator
 

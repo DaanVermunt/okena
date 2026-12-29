@@ -2965,6 +2965,7 @@ mod tests {
             detail: None,
             pr_url: None,
             reviewer: None,
+            question: None,
         });
         let g = assemble(&i);
         assert!(g.attention().is_empty());

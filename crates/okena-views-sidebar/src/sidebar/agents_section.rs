@@ -381,7 +381,12 @@ impl Sidebar {
             .as_ref()
             .and_then(|a| a.status.clone())
             .filter(|s| !s.trim().is_empty());
-        let card = card_state(running, activity);
+        let card = card_state(running, activity).with_loop_question(
+            p.agent
+                .as_ref()
+                .and_then(|a| a.looped.as_ref())
+                .is_some_and(|l| l.question.is_some()),
+        );
         let finished = okena_workspace::state::session_cleanup::finished(
             p.agent.as_ref().and_then(|a| a.state),
             Some(card),

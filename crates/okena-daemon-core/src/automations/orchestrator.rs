@@ -1603,6 +1603,7 @@ impl Engine {
                 "nudges": l.nudges,
                 "max_nudges": l.max_nudges,
                 "detail": l.detail,
+                "question": l.question,
             })),
             "closed": p.closed_at.is_some(),
             // Nothing left to do: a parent may close it (okena_close_sessions).

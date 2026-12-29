@@ -31,6 +31,7 @@ pub const fn file(flow: Flow) -> &'static str {
         Flow::LoopReview => include_str!("templates/briefs/loop-review.md"),
         Flow::LoopConflict => include_str!("templates/briefs/loop-conflict.md"),
         Flow::LoopBehind => include_str!("templates/briefs/loop-behind.md"),
+        Flow::LoopQueue => include_str!("templates/briefs/loop-queue.md"),
         Flow::LoopNotDone => include_str!("templates/briefs/loop-not-done.md"),
         Flow::LoopStalled => include_str!("templates/briefs/loop-stalled.md"),
         Flow::MachineSetup => include_str!("templates/briefs/machine-setup.md"),

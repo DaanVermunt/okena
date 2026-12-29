@@ -508,9 +508,8 @@ mod tests {
             // Reading and grouping, every few minutes: not the dearest model.
             FleetCurator => Some("sonnet"),
             // Sent into a session already running on its own model.
-            LoopCiFailed | LoopReview | LoopConflict | LoopBehind | LoopNotDone | LoopStalled => {
-                None
-            }
+            LoopCiFailed | LoopReview | LoopConflict | LoopBehind | LoopQueue | LoopNotDone
+            | LoopStalled => None,
         };
         for flow in Flow::all() {
             let b = brief(*flow, &[], &Vars::new());

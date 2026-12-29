@@ -5,11 +5,11 @@ import { useApp } from "../../state/store";
 import {
   ACTIVITY_LABEL,
   ROLE_BADGE,
+  agentActivity,
   agentRole,
   buildAgentsModel,
   linkedTasks,
   rowWantsAttention,
-  sessionActivity,
   sessionAgent,
   sessionGoal,
   sessionTitle,
@@ -224,7 +224,7 @@ function sessionMenuItems(
       onSelect: () => void run({ action: "agent_move_to_space", project_id: id, space: space.id }, "Moving the session"),
     });
   }
-  if (running && wantsAttention(sessionActivity(project, null))) {
+  if (running && wantsAttention(agentActivity(project, null))) {
     items.push({
       label: "Settle",
       separated: true,

@@ -102,6 +102,11 @@ pub struct AgentLoop {
     /// The login whose review the loop asked for, or found already asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<String>,
+    /// What only a person can settle (nobody reviews, the merge queue keeps
+    /// throwing the PR out, the loop gave up). Kept until the PR shows it was
+    /// settled, so a client that connects later still sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
 }
 
 /// Where a reviewer offered for a PR comes from. The picker lists them in
