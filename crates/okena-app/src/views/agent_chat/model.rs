@@ -484,11 +484,14 @@ pub(crate) fn dialog_summary(dialog: &ApiClaudeDialog) -> String {
 }
 
 /// A slash command the message box offers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SlashCommand {
     /// Without the slash.
     pub name: String,
     pub description: String,
+    /// What can follow it, as its author wrote it: `[pr] [--dry]`. Empty when
+    /// it says nothing.
+    pub argument_hint: String,
     /// It opens a picker or a screen in Claude's terminal, so the chat makes
     /// way for that.
     pub in_terminal: bool,
@@ -588,9 +591,29 @@ pub(crate) fn builtin_commands() -> Vec<SlashCommand> {
         .map(|(name, description, in_terminal)| SlashCommand {
             name: name.to_string(),
             description: description.to_string(),
+            argument_hint: builtin_argument_hint(name).to_string(),
             in_terminal: *in_terminal,
         })
         .collect()
+}
+
+/// What can follow one of Claude Code's own commands, for those that take more
+/// than a choice.
+fn builtin_argument_hint(command: &str) -> &'static str {
+    match command {
+        "compact" => "<optional custom summarization instructions>",
+        "loop" => "[interval] [prompt]",
+        "code-review" => "[low|medium|high|xhigh|max] [--comment] [--fix] [pr|branch|path]",
+        _ => "",
+    }
+}
+
+/// What can follow the command that is all there is to `text`, until something
+/// does. Only at the start of the message, as Claude runs no other.
+pub(crate) fn argument_hint<'a>(text: &str, commands: &'a [SlashCommand]) -> Option<&'a str> {
+    let name = text.strip_prefix('/')?.trim_end_matches(' ');
+    let command = commands.iter().find(|c| c.name == name)?;
+    Some(command.argument_hint.as_str()).filter(|hint| !hint.is_empty())
 }
 
 /// What can follow a command: a heading, and each choice with what it means.
@@ -719,6 +742,7 @@ fn read_skills(dir: &std::path::Path) -> Vec<SlashCommand> {
             Some(SlashCommand {
                 name: entry.file_name().to_str()?.to_string(),
                 description: command_description(&text),
+                argument_hint: command_argument_hint(&text),
                 in_terminal: false,
             })
         })
@@ -786,7 +810,12 @@ pub(crate) fn read_custom_commands(dirs: &[std::path::PathBuf]) -> Vec<SlashComm
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            out.push(SlashCommand { name, description: command_description(&text), in_terminal: false });
+            out.push(SlashCommand {
+                name,
+                description: command_description(&text),
+                argument_hint: command_argument_hint(&text),
+                in_terminal: false,
+            });
         }
     }
     let mut out = Vec::new();
@@ -802,10 +831,16 @@ fn front_matter(text: &str, key: &str) -> Option<String> {
     let mut lines = text.strip_prefix("---")?.lines().skip(1).take_while(|line| line.trim() != "---");
     let value = lines.find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?.trim();
     if !value.is_empty() && !value.starts_with(['>', '|']) {
-        return Some(value.trim_matches(['"', '\'']).to_string());
+        // The pair around it, not a quote that is the value's own.
+        let unquoted = ['"', '\''].iter().find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q));
+        return Some(unquoted.unwrap_or(value).to_string());
     }
     let block: Vec<&str> = lines.take_while(|line| line.starts_with(' ')).map(str::trim).collect();
     Some(block.join(" "))
+}
+
+fn command_argument_hint(text: &str) -> String {
+    front_matter(text, "argument-hint").unwrap_or_default()
 }
 
 fn command_description(text: &str) -> String {
@@ -1107,7 +1142,7 @@ mod tests {
     fn commands_are_matched_loosely_and_the_likeliest_first() {
         let commands: Vec<SlashCommand> =
             ["debug", "slack:standup", "schedule", "duplicate-detection", "clear", "stats"]
-                .map(|name| SlashCommand { name: name.into(), description: String::new(), in_terminal: false })
+                .map(|name| SlashCommand { name: name.into(), ..Default::default() })
                 .into();
         let names = |word: &str| -> Vec<&str> {
             matching_commands(word, &commands).into_iter().map(|at| commands[at].name.as_str()).collect()
@@ -1164,6 +1199,31 @@ mod tests {
         let found = read_custom_commands(&[dir.path().to_path_buf()]);
         let pairs: Vec<_> = found.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect();
         assert_eq!(pairs, [("git:sync", "Sync the branch"), ("ship", "Ship it")]);
+    }
+
+    #[test]
+    fn a_command_says_what_can_follow_it_until_something_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("skills/qa-round/SKILL.md", "---\nargument-hint: \"[newest|pr:4533] [--dry]\"\n---\n");
+        write("skills/plain/SKILL.md", "---\ndescription: Takes nothing\n---\n");
+        // YAML reads this one as a list; Claude shows it as written.
+        write("commands/new.md", "---\nargument-hint: [bolt-js | bolt-python]\n---\n");
+        write("commands/credit.md", "---\nargument-hint: \"<verb>, e.g. 'credit Acme'\"\n---\n");
+        let commands = read_own_commands(dir.path(), None);
+        let hint = |text: &str| argument_hint(text, &commands);
+
+        assert_eq!(hint("/qa-round"), Some("[newest|pr:4533] [--dry]"));
+        assert_eq!(hint("/qa-round "), Some("[newest|pr:4533] [--dry]"));
+        assert_eq!(hint("/new "), Some("[bolt-js | bolt-python]"));
+        assert_eq!(hint("/credit "), Some("<verb>, e.g. 'credit Acme'"));
+        for text in ["", "/", "/qa", "/qa-round n", "/qa-round\n", "then /qa-round ", "/plain ", "/unknown "] {
+            assert_eq!(hint(text), None, "{text:?}");
+        }
     }
 
     #[test]
